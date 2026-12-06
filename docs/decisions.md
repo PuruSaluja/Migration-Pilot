@@ -190,19 +190,22 @@ FR-3 needs ≥ 15 labelled fixtures with ≥ 90% correct, but the Phase 2 DoD sa
 
 **D2 [CALL][SPEC] How test files are identified.**
 This extends the §11.2(e) list. A path is a test file if it matches any of these:
-- **Test file patterns:** `tests/**`, `test/**`, `testdata/**`, `test_*.py`, `*_test.py`, `*.test.*`, `*.spec.*`, `__tests__/**`, `src/test/**`
+- **Test file patterns:** `tests/**`, `test/**`, `testdata/**`, `test_*.py`, `*_test.py`, `*.test.*`, `*.spec.*`, `__tests__/**`, `src/test/**`; since P2-15 also `__mocks__/**` and `spec/**`
 - **Snapshots:** `__snapshots__/**`, `*.snap`
-- **Setup files:** the files that jest/vitest `setupFiles` and `setupFilesAfterEach` point to
-- **Baseline results:** any file the baseline JUnit results name
+- **Setup files:** the files that jest/vitest `setupFiles`, `setupFilesAfterEnv` (jest's real option name; this line first said `setupFilesAfterEach`), `globalSetup`, `globalTeardown`, `testEnvironment`, `snapshotResolver` and `testSequencer` point to, read statically from the base tree, plus the conventional `setupTests.*`, `jest.setup.*` and `vitest.setup.*`
+- **Baseline results:** any file the baseline test results name (JUnit or log)
+
+All patterns match at any depth and ignore case (P2-15, 2026-12-05; SPEC §11.2 and §20). A config or setup value the host cannot read statically blocks the baseline, except in configs inside `fixtures/`, `__fixtures__/` or `testdata/` (test data, not runner configs). Known gaps for P2-15b are listed in SPEC §11.2.
 
 Test config (always flagged, and gated by §11.2(e)):
 - `conftest.py`
-- jest and vitest configs, including `vitest.workspace`
-- `pytest.ini`, `[tool.pytest]`, `setup.cfg [tool:pytest]`, `tox.ini [pytest]`
+- jest and vitest configs, including `vitest.workspace`, `jest.preset.*`, `jest-preset.*`, `jest.*.config.*`, `vitest.*.config.*`, and the modules a jest/vitest config loads as `preset` or by relative import
+- the `test` section of `vite.config.*` / `vite.*.config.*`
+- `pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml`, `[tool.pytest]`, `setup.cfg [tool:pytest]`, `tox.ini [pytest]`
 - `.mocharc*`
-- in `package.json`: `scripts.test` and the `jest` key
+- in `package.json`: `scripts.test` and the `jest`, `mocha`, `nyc` and `c8` keys
 - coverage configs: `.coveragerc`, nyc/c8 config, and `--cov-fail-under` wherever it appears
-- Surefire excludes and Gradle test filters
+- Surefire excludes and Gradle test filters (any `*.gradle` / `*.gradle.kts`)
 
 This is an [OPUS] task with tests written first.
 
