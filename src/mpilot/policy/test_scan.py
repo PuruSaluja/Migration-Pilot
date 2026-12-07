@@ -31,6 +31,15 @@ a test file (a fixture under `tests/`) never blocks: everything in it is gated a
 Targets outside the tree or missing from it are reported but do not block: they are not repo
 files.
 
+When jest's own resolved config is available (`policy/runner_config.py`, `jest --showConfig`
+run at baseline), `build_classifier(resolved=...)` adds the files it names, and a blocking
+warning about a jest config is waived (kept, not blocking): jest has said what the test command
+loads, which is what the static reading of that config was for. Only findings about a setup
+option's value or use are waived, and only for the command jest resolved; findings about config
+modules (a `preset` or import that cannot be read, modules too far), roots, unreadable configs,
+vitest/vite configs and too many configs still block, and nothing is waived while any config
+imports a package of this repository by name (a config module the scan does not read yet).
+
 Repo content cannot make the scan run away: configs read, nesting depth, values per config and
 constant lookups are all capped, and constants are memoized and cycle-checked.
 """
@@ -41,10 +50,10 @@ import json
 import posixpath
 import re
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from fnmatch import translate
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import tree_sitter_language_pack as tslp
 from tree_sitter import Node
@@ -54,6 +63,9 @@ from mpilot.policy.gate import TreeReader
 from mpilot.policy.test_files import D2Classifier
 from mpilot.verify.results import ParsedTests, Runner
 from mpilot.verify.test_ids import JEST_SEPARATOR, PYTEST_SEPARATOR, VITEST_SEPARATOR
+
+if TYPE_CHECKING:
+    from mpilot.policy.runner_config import ResolvedConfig
 
 #: The config options whose values are files of test code.
 SETUP_KEYS: Final = frozenset(
@@ -113,6 +125,12 @@ _NOT_A_CONFIG = re.compile(
 #: TypeScript compiler's config (and may hold comments, which JSON does not allow).
 _NEVER_FOLLOWED = re.compile(translate("tsconfig*.json"), re.IGNORECASE)
 _SCANNED = re.compile("|".join(translate(p) for p in SCANNED_NAMES), re.IGNORECASE)
+#: Configs found by name that only vitest reads; every other scanned name is jest's (in
+#: package.json only the `jest` key is read).
+_VITEST_NAMES = re.compile(
+    "|".join(translate(p) for p in ("vitest.*", "vite.config.*", "vite.*.config.*")),
+    re.IGNORECASE,
+)
 #: Config files read at most (scanned by name plus followed); past it the scan blocks. Nx
 #: monorepos have hundreds of jest configs.
 MAX_CONFIG_FILES: Final = 2000
@@ -139,6 +157,8 @@ class ScanIssue(StrEnum):
     OUTSIDE = "outside"  # a target outside the tree
     MISSING = "missing"  # a target that is not in the tree
     NAMED_MISSING = "named_missing"  # a `named` path that is not in the tree
+    UNTRACKED = "untracked"  # the runner loads a workspace file that is not in the base tree
+    WORKSPACE_IMPORT = "workspace_import"  # a config imports a package of this repo by name
 
 
 #: Issues that mean a file that loads test code may have been missed.
@@ -150,8 +170,13 @@ BLOCKING_ISSUES: Final = frozenset(
         ScanIssue.TOO_MANY,
         ScanIssue.TOO_DEEP,
         ScanIssue.TOO_FAR,
+        ScanIssue.UNTRACKED,
     }
 )
+#: Blocking issues jest's resolved config can stand in for: a setup option's value or use that
+#: could not be read, in a jest config. Never one about the config modules a config loads
+#: (`preset`, imports, too far: jest does not print those), its root, or the config as a whole.
+_WAIVABLE: Final = frozenset({ScanIssue.UNREAD_VALUE, ScanIssue.UNREAD_MENTION})
 
 
 @dataclass(frozen=True)
@@ -161,6 +186,10 @@ class ScanWarning:
     message: str
     key: str | None = None
     blocking: bool = False
+    #: The runner the config is read for ("jest" / "vitest"), None when unknown or both.
+    runner: str | None = None
+    #: Set when a blocking finding was waived, saying by what.
+    waived_by: str | None = None
 
     def __str__(self) -> str:
         return self.message
@@ -171,6 +200,8 @@ class SetupScan:
     files: frozenset[str]
     warnings: tuple[ScanWarning, ...] = ()
     configs: frozenset[str] = frozenset()  # config modules loaded by a jest/vitest config
+    #: Configs that import a package of this repo by name (not read; P2-15c).
+    workspace_imports: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -240,6 +271,8 @@ class _Found:
     roots: list[_Value] = field(default_factory=list)
     follows: list[tuple[str, _Value]] = field(default_factory=list)  # preset / imports
     mentions: list[str] = field(default_factory=list)  # setup options used but not read
+    bare: list[str] = field(default_factory=list)  # modules imported by package name
+    package_name: str | None = None  # a package.json's `name`
 
     def _check(self) -> None:
         if len(self.values) + len(self.roots) + len(self.follows) > MAX_VALUES:
@@ -418,6 +451,12 @@ class _Evaluator:
             return self._constant(node, depth)
         if kind == "call_expression":
             return self._call(node, depth)
+        if kind == "ternary_expression":  # either branch may be taken: both count
+            out = []
+            for name in ("consequence", "alternative"):
+                branch = node.child_by_field_name(name)
+                out.extend(self.values(branch, depth + 1) if branch else [self._unread(node)])
+            return out
         if kind == "new_expression":
             return self._new_url(node)
         if kind == "member_expression":
@@ -488,6 +527,15 @@ class _Evaluator:
         return [self._unread(node)]
 
 
+def _import_argument(node: Node) -> Node | None:
+    """The one argument of `require(x)` / `import(x)`."""
+    fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+    if fn is None or args is None or _text(fn) not in ("require", "import"):
+        return None
+    params = [a for a in args.named_children if a.type != "comment"]
+    return params[0] if len(params) == 1 else None
+
+
 def _imported(node: Node) -> str | None:
     """The specifier of `import ... from 'x'`, `import('x')`, `require('x')`, if a literal."""
     if node.type == "import_statement":
@@ -517,6 +565,25 @@ def _member_key(node: Node | None, allowed: frozenset[str]) -> str | None:
 _ASSIGNED_KEYS: Final = SETUP_KEYS | ROOT_KEYS | {PRESET_KEY}
 
 
+def _follow_import(found: _Found, values: list[_Value]) -> None:
+    """Relative names are followed as config modules, package names recorded (`bare`), and
+    what cannot be read is followed as unread (it blocks)."""
+    follow: list[_Value] = []
+    for value in values:
+        if isinstance(value, _Name) and not value.text.startswith("."):
+            found.bare.append(value.text)
+        else:
+            follow.append(_Here(value.text) if isinstance(value, _Name) else value)
+    if follow:
+        found.add_follow("import", follow)
+
+
+def _package_of(spec: str) -> str:
+    """The package a bare import names: `@org/a/x` -> `@org/a`, `a/x` -> `a`."""
+    parts = spec.split("/")
+    return "/".join(parts[:2]) if spec.startswith("@") else parts[0]
+
+
 def _from_code(source: str, path: str, found: _Found, *, follow_imports: bool) -> None:
     parser = tslp.get_parser(_language(path))
     root = parser.parse(source.encode("utf-8")).root_node
@@ -542,13 +609,16 @@ def _from_code(source: str, path: str, found: _Found, *, follow_imports: bool) -
                 values = [right] if right is not None else []
         elif node.type == "import_statement":
             spec = _imported(node)
-            if follow_imports and spec is not None and spec.startswith("."):
-                found.add_follow("import", [_Here(spec)])
+            if follow_imports and spec is not None:
+                _follow_import(found, [_Name(spec)])
         elif node.type == "call_expression":
             spec = _imported(node)
             if spec is not None:
-                if follow_imports and spec.startswith("."):
-                    found.add_follow("import", [_Here(spec)])
+                if follow_imports:
+                    _follow_import(found, [_Name(spec)])
+            elif (argument := _import_argument(node)) is not None:
+                if follow_imports:  # a computed name: follow what can be read, block on the rest
+                    _follow_import(found, evaluator.values(argument))
             else:
                 fn = node.child_by_field_name("function")
                 prop = fn.child_by_field_name("property") if fn is not None else None
@@ -687,6 +757,8 @@ def _read_config(
                     f"{config}: not valid JSON; what it loads is not classified",
                 )
             if posixpath.basename(config).lower() == "package.json":
+                if isinstance(data, dict) and isinstance(data.get("name"), str):
+                    found.package_name = data["name"]
                 data = data.get("jest") if isinstance(data, dict) else None
                 if not isinstance(data, dict):
                     return found, None
@@ -704,15 +776,22 @@ def _read_config(
     return found, None
 
 
+def _runner_by_name(config: str) -> str:
+    return "vitest" if _VITEST_NAMES.match(posixpath.basename(config)) else "jest"
+
+
 def setup_files(tree: TreeReader) -> SetupScan:
     """The files jest and vitest configs in `tree` load as test code, and the config modules
     they load, read without running anything."""
     paths = tree.paths()
     queue = [(config, 0) for config in _scanned_configs(paths)]  # (config, hops from a named one)
     seen = {config for config, _ in queue}
+    runners: dict[str, set[str]] = {config: {_runner_by_name(config)} for config in seen}
     warnings: list[ScanWarning] = []
     files: set[str] = set()
     configs: set[str] = set()
+    package_names: set[str] = set()
+    bare: dict[str, list[str]] = {}
     read = 0
     while queue:
         config, hops = queue.pop(0)
@@ -733,6 +812,17 @@ def setup_files(tree: TreeReader) -> SetupScan:
             warnings.append(problem)
         if found is None:
             continue
+        if found.package_name is not None:
+            package_names.add(found.package_name)
+        presets = [  # a preset named like a package is loaded like one
+            v.text
+            for k, v in found.follows
+            if k == PRESET_KEY
+            and isinstance(v, _Name)
+            and not v.text.strip().startswith((".", "/", "<rootDir>"))
+        ]
+        if found.bare or presets:
+            bare[config] = [*found.bare, *presets]
         here = posixpath.dirname(config)
         roots: list[str] = []
         for root in found.roots:
@@ -783,12 +873,37 @@ def setup_files(tree: TreeReader) -> SetupScan:
             for target in result.files:
                 if _NEVER_FOLLOWED.match(posixpath.basename(target)) is not None:
                     continue
+                runners.setdefault(target, set()).update(runners[config])
                 if _NOT_A_CONFIG.match(posixpath.basename(target)) is None:
                     configs.add(target)
                 if target not in seen:
                     seen.add(target)
                     queue.append((target, hops + 1))
-    return SetupScan(files=frozenset(files), warnings=tuple(warnings), configs=frozenset(configs))
+
+    importers: set[str] = set()
+    for config, specs in sorted(bare.items()):
+        local = sorted({_package_of(x) for x in specs} & package_names)
+        if local:
+            importers.add(config)
+            warnings.append(
+                _warning(
+                    ScanIssue.WORKSPACE_IMPORT,
+                    config,
+                    f"{config}: imports {', '.join(local)}, a package of this repository, by "
+                    "name; it is not read, and jest's resolved config cannot stand in for it",
+                )
+            )
+
+    def runner_of(path: str) -> str | None:
+        found = runners.get(path, set())
+        return next(iter(found)) if len(found) == 1 else None
+
+    return SetupScan(
+        files=frozenset(files),
+        warnings=tuple(replace(w, runner=runner_of(w.path)) for w in warnings),
+        configs=frozenset(configs),
+        workspace_imports=frozenset(importers),
+    )
 
 
 # ---------------------------------------------------------------- files named in the results
@@ -854,14 +969,40 @@ def build_classifier(
     results: Iterable[ParsedTests] = (),
     *,
     named: Iterable[str] | Mapping[str, str] = (),
+    resolved: ResolvedConfig | None = None,
+    test_cmd: str | None = None,
 ) -> ClassifierBuild:
     """The D2 classifier for a run, from the base tree, the baseline results and `named`:
     paths already known to be test files (on resume, the keys of `Baseline.test_file_hashes`,
     which hold the files the results named). A `named` path not in the tree is dropped.
+    `resolved` is the runner's own resolved config, taken at baseline: its files are added and
+    its warnings kept. If none of them blocks and it was resolved for `test_cmd`, the command
+    the run judges, the static scan's blocking findings about a setup option's value or use in
+    that runner's configs are waived (`waived_by`); nothing else is.
     `ClassifierBuild.blocking` lists what the baseline must stop on (SPEC §11.2)."""
     paths = tree.paths()
     setup = setup_files(tree)
     warnings = list(setup.warnings)
+    setup_found = set(setup.files)
+    if resolved is not None:
+        setup_found |= resolved.files
+        if (
+            not resolved.blocking
+            and test_cmd is not None
+            and resolved.command == test_cmd
+            and not setup.workspace_imports  # a config module jest does not print, unread
+        ):
+            note = f"{resolved.runner} --showConfig"
+            warnings = [
+                replace(w, blocking=False, waived_by=note)
+                if w.blocking
+                and w.kind in _WAIVABLE
+                and w.key in SETUP_KEYS
+                and w.runner == resolved.runner
+                else w
+                for w in warnings
+            ]
+        warnings.extend(resolved.warnings)
     named_files = set(files_named_in_results(results, paths))
     for path in sorted(set(named)):
         if path in paths:
@@ -876,7 +1017,7 @@ def build_classifier(
             )
     return ClassifierBuild(
         classifier=D2Classifier(
-            setup_files=setup.files,
+            setup_files=frozenset(setup_found),
             named_files=frozenset(named_files),
             config_files=setup.configs,
         ),

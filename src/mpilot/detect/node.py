@@ -21,6 +21,7 @@ Decisions (none changes a SPEC [REC] item; see PROGRESS.md):
   used when there is a `tsconfig.json` and `typescript` is a dependency.
 - JUnit flags are appended only when the test script itself runs the test runner (no `&&`,
   pipes, redirects, or `npm run` wrappers); otherwise results fall back to log parsing.
+  The same rule decides when `--showConfig` can be appended for jest (`show_config_invocation`).
 """
 
 from __future__ import annotations
@@ -105,6 +106,8 @@ class NodeDetection:
     warnings: tuple[str, ...] = ()
     #: Set only when reporter flags can be appended to the test script safely (see module doc).
     junit_runner_for_args: str | None = None
+    #: The runner flags can be appended to the test script for, reporter or not (same rule).
+    args_runner: str | None = None
 
     @property
     def is_monorepo(self) -> bool:
@@ -320,6 +323,18 @@ def _junit_reporter(
     return Detected(package, source)
 
 
+def _args_runner(script: str, runner: Detected | None) -> str | None:
+    """The runner whose flags can be appended to `<pm> test`: the test script runs it directly,
+    with nothing chained or wrapped."""
+    if runner is None:
+        return None
+    direct = runner.source == "package.json#scripts.test" and _runner_of(script) == runner.value
+    wrapped = _SCRIPT_REF.search(script) is not None
+    if direct and not wrapped and not _UNSAFE_TO_APPEND.search(script):
+        return runner.value
+    return None
+
+
 def _junit_runner_for_args(
     script: str, runner: Detected | None, reporter: Detected | None, warnings: list[str]
 ) -> str | None:
@@ -327,10 +342,8 @@ def _junit_runner_for_args(
     reporter exists but cannot be used)."""
     if runner is None or reporter is None:
         return None
-    direct = runner.source == "package.json#scripts.test" and _runner_of(script) == runner.value
-    wrapped = _SCRIPT_REF.search(script) is not None
-    if direct and not wrapped and not _UNSAFE_TO_APPEND.search(script):
-        return runner.value
+    if (found := _args_runner(script, runner)) is not None:
+        return found
     warnings.append(
         "the test script runs several commands or wraps another script: "
         "cannot add reporter flags safely, so JUnit XML is not used"
@@ -572,6 +585,18 @@ def _workspaces(
     return tuple(found)
 
 
+def show_config_invocation(detection: NodeDetection) -> str | None:
+    """The test command with `--showConfig` (P2-15b, SPEC §11.2), or None when there is no
+    safe way: jest only (vitest and mocha print no resolved config), and only when the test
+    script runs jest directly (the rule for JUnit flags), so the config arguments the script
+    passes (`-c`, `--projects`) are the ones jest resolves. jest prints the config as JSON on
+    stdout and exits without running a test; `runner_config.parse_jest_show_config` reads it."""
+    if detection.args_runner != "jest" or detection.test_cmd is None:
+        return None
+    separator = " -- " if detection.package_manager.value == "npm" else " "
+    return f"{detection.test_cmd.value}{separator}--showConfig"
+
+
 def scoped_test_cmd(detection: NodeDetection, package: WorkspacePackage) -> str | None:
     """The command that runs one workspace package's tests, or None if it has none (or, for
     yarn, no usable name)."""
@@ -608,11 +633,13 @@ def detect_node(tree: TreeReader) -> NodeDetection:
     scripts_test = _real_test_script(pkg)
     test_cmd = runner = reporter = None
     junit_runner: str | None = None
+    args_runner: str | None = None
     if scripts_test is not None:
         test_cmd = Detected(f"{pm} test", "package.json#scripts.test")
         runner = _test_runner(pkg, scripts_test)
         reporter = _junit_reporter(pkg, runner, warnings)
         junit_runner = _junit_runner_for_args(scripts_test, runner, reporter, warnings)
+        args_runner = _args_runner(scripts_test, runner)
     else:
         warnings.append("no test command: package.json has no usable scripts.test")
 
@@ -657,4 +684,5 @@ def detect_node(tree: TreeReader) -> NodeDetection:
         root_test_covers_workspaces=covers,
         warnings=tuple(dict.fromkeys(warnings)),
         junit_runner_for_args=junit_runner,
+        args_runner=args_runner,
     )

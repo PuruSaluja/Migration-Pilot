@@ -24,6 +24,7 @@ from mpilot.detect.node import (
     is_node_project,
     junit_invocation,
     scoped_test_cmd,
+    show_config_invocation,
 )
 from mpilot.testing.doubles import DictTree
 
@@ -980,3 +981,53 @@ def test_a_wrapper_named_after_the_runner_is_still_a_wrapper() -> None:
     assert d.test_runner.value == "jest"
     assert d.junit_reporter is not None
     assert junit_invocation(d, "junit.xml") is None
+
+
+# --- --showConfig (P2-15b) -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("lock", "expected"),
+    [
+        ("package-lock.json", "npm test -- --showConfig"),
+        ("pnpm-lock.yaml", "pnpm test --showConfig"),
+        ("yarn.lock", "yarn test --showConfig"),
+    ],
+)
+def test_show_config_is_appended_when_the_script_runs_jest_directly(
+    lock: str, expected: str
+) -> None:
+    pkg = {"name": "x", "scripts": {"test": "jest -c config/unit.jest.js --ci"}}
+    detection = detect(pkg, **{lock: "lockfileVersion: '9.0'\n" if "pnpm" in lock else "{}"})
+    assert show_config_invocation(detection) == expected
+
+
+def test_show_config_needs_no_junit_reporter() -> None:
+    detection = detect({"name": "x", "scripts": {"test": "jest"}})
+    assert detection.junit_reporter is None
+    assert detection.args_runner == "jest"
+    assert show_config_invocation(detection) == "npm test -- --showConfig"
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "jest && eslint .",
+        "jest | tee out",
+        "jest > out.txt",
+        "npm run test:unit",
+        "cross-env CI=1 jest $ARGS",
+        "vitest run",
+        "mocha",
+        NPM_STUB,
+    ],
+)
+def test_show_config_is_not_offered_when_flags_cannot_reach_jest(script: str) -> None:
+    detection = detect({"name": "x", "scripts": {"test": script, "test:unit": "jest"}})
+    assert show_config_invocation(detection) is None
+
+
+def test_show_config_is_not_offered_without_a_test_command() -> None:
+    detection = detect({"name": "x"})
+    assert detection.test_cmd is None
+    assert show_config_invocation(detection) is None

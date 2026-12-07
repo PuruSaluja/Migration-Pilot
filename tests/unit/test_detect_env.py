@@ -429,3 +429,12 @@ def test_an_unknown_run_is_a_key_error(tmp_path: Path) -> None:
     held = lease_for(store)
     with pytest.raises(KeyError):
         persist_env(store, RUN.__class__("nope"), profile, lease=held)
+
+
+def test_show_config_follows_the_heuristic_command_only() -> None:
+    files = node_files()
+    plain = detect(files)
+    assert plain.show_config() == "npm test -- --showConfig"
+    replaced = detect(files, user=DetectOverrides(test_cmd="npx jest"))
+    assert replaced.show_config() is None  # an override runs as it is typed
+    assert detect(python_files()).show_config() is None

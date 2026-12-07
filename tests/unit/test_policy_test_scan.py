@@ -1013,3 +1013,110 @@ def test_ts_jest_reading_tsconfig_is_not_test_config() -> None:
         }
     )
     assert (found.configs, found.warnings) == (frozenset(), ())
+
+
+# ---------------------------------------------------------------- computed imports (P2-15b review)
+
+
+def test_a_computed_import_that_can_be_read_is_followed() -> None:
+    found = full(
+        {
+            "jest.config.js": (
+                "const path = require('path');\n"
+                "const name = './b.js';\n"
+                "module.exports = { ...require(path.join(__dirname, 'a.js')), ...require(name) };"
+            ),
+            "a.js": "module.exports = { setupFiles: ['<rootDir>/sa.js'] };",
+            "b.js": "module.exports = { setupFiles: ['<rootDir>/sb.js'] };",
+            "sa.js": "",
+            "sb.js": "",
+        }
+    )
+    assert found.files == {"sa.js", "sb.js"}
+    assert found.configs == {"a.js", "b.js"}
+    assert [w for w in found.warnings if w.blocking] == []
+
+
+def test_a_computed_import_of_a_package_name_is_not_followed() -> None:
+    found = full({"jest.config.js": "const n = 'ts-jest/presets';\nmodule.exports = require(n);"})
+    assert (found.configs, found.warnings) == (frozenset(), ())
+
+
+@pytest.mark.parametrize(
+    "call",
+    ["require(`./cfg/${env}.js`)", "require(pick())", "import(base + '.js')"],
+)
+def test_a_computed_import_that_cannot_be_read_blocks(call: str) -> None:
+    found = full({"jest.config.js": f"module.exports = {call};"})
+    [warning] = found.warnings
+    assert (warning.kind, warning.key, warning.blocking) == (
+        ScanIssue.UNREAD_VALUE,
+        "import",
+        True,
+    )
+
+
+def test_a_computed_import_in_a_vite_config_is_app_code_and_not_followed() -> None:
+    found = full(
+        {
+            "vite.config.ts": "export default { ...require(pick()), ...require('./app.js') };",
+            "app.js": "module.exports = { setupFiles: load() };",
+        }
+    )
+    assert (found.warnings, found.configs) == ((), frozenset())
+
+
+def test_both_branches_of_a_conditional_count() -> None:
+    files, warnings = scan(
+        {
+            "jest.config.js": (
+                "module.exports = { setupFiles: [ci ? './ci-setup.js' : './setup.js'],\n"
+                "  ...require(ci ? './a.js' : './b.js') };"
+            ),
+            "ci-setup.js": "",
+            "setup.js": "",
+            "a.js": "",
+            "b.js": "",
+        }
+    )
+    assert (files, warnings) == ({"ci-setup.js", "setup.js"}, ())
+    assert full(
+        {
+            "jest.config.js": "module.exports = require(ci ? './a.js' : './b.js');",
+            "a.js": "",
+            "b.js": "",
+        }
+    ).configs == {"a.js", "b.js"}
+
+
+def test_a_conditional_with_an_unreadable_branch_blocks() -> None:
+    [warning] = full(
+        {"jest.config.js": "module.exports = { setupFiles: [ci ? f() : './s.js'] };", "s.js": ""}
+    ).warnings
+    assert (warning.kind, warning.blocking) == (ScanIssue.UNREAD_VALUE, True)
+
+
+@pytest.mark.parametrize(
+    ("spec", "local"),
+    [
+        ("@org/base", True),
+        ("@org/base/jest", True),
+        ("base-cfg", True),
+        ("base-cfg/x", True),
+        ("@org/other", False),
+        ("ts-jest", False),
+        ("node:path", False),
+    ],
+)
+def test_a_config_importing_a_package_of_this_repo_is_recorded(spec: str, local: bool) -> None:
+    found = full(
+        {
+            "packages/a/package.json": json.dumps({"name": "@org/base"}),
+            "packages/b/package.json": json.dumps({"name": "base-cfg"}),
+            "jest.config.js": f"const b = require('{spec}');\nmodule.exports = b;",
+        }
+    )
+    assert found.workspace_imports == ({"jest.config.js"} if local else frozenset())
+    assert [(w.kind, w.blocking) for w in found.warnings] == (
+        [(ScanIssue.WORKSPACE_IMPORT, False)] if local else []
+    )

@@ -195,7 +195,7 @@ This extends the §11.2(e) list. A path is a test file if it matches any of thes
 - **Setup files:** the files that jest/vitest `setupFiles`, `setupFilesAfterEnv` (jest's real option name; this line first said `setupFilesAfterEach`), `globalSetup`, `globalTeardown`, `testEnvironment`, `snapshotResolver` and `testSequencer` point to, read statically from the base tree, plus the conventional `setupTests.*`, `jest.setup.*` and `vitest.setup.*`
 - **Baseline results:** any file the baseline test results name (JUnit or log)
 
-All patterns match at any depth and ignore case (P2-15, 2026-12-05; SPEC §11.2 and §20). A config or setup value the host cannot read statically blocks the baseline, except in configs inside `fixtures/`, `__fixtures__/` or `testdata/` (test data, not runner configs). Known gaps for P2-15b are listed in SPEC §11.2.
+All patterns match at any depth and ignore case (P2-15, 2026-12-05; SPEC §11.2 and §20). A config or setup value the host cannot read statically blocks the baseline, except in configs inside `fixtures/`, `__fixtures__/` or `testdata/` (test data, not runner configs). For jest, setup files also come from jest's own resolved config (`--showConfig` at baseline, P2-15b, owner decision 2026-12-07): a file either source names counts, and with a usable resolved config the static findings about jest configs do not block. Remaining static gaps (P2-15c) are listed in SPEC §11.2.
 
 Test config (always flagged, and gated by §11.2(e)):
 - `conftest.py`

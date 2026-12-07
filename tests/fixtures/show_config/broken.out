@@ -1,0 +1,4 @@
+
+> sc-broken@1.0.0 test
+> jest --showConfig
+

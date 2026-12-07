@@ -1,0 +1,8 @@
+● Validation Error:
+
+  Module <rootDir>/missing.js in the setupFiles option was not found.
+         <rootDir> is: /workspace
+
+  Configuration Documentation:
+  https://jestjs.io/docs/configuration
+

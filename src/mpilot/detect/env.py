@@ -34,6 +34,7 @@ from mpilot.detect.node import (
     NodeDetection,
     detect_node,
     is_node_project,
+    show_config_invocation,
 )
 from mpilot.detect.node import junit_invocation as node_junit
 from mpilot.detect.python import (
@@ -82,6 +83,13 @@ class EnvDetection:
         if self.python is not None:
             return python_junit(self.python, output_path)
         return None
+
+    def show_config(self) -> str | None:
+        """The test command with the runner's print-resolved-config flag (jest only), under
+        the same rule as `junit`: only while the profile's test command is the heuristic one."""
+        if self.profile.test_cmd != self.heuristic_test_cmd or self.node is None:
+            return None
+        return show_config_invocation(self.node)
 
 
 def _pick(
