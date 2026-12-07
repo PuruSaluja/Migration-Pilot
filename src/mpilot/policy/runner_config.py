@@ -95,12 +95,13 @@ class ResolvedConfig:
         return tuple(w for w in self.warnings if w.blocking)
 
 
-#: Project options that choose which test files run, compared between baseline and final run.
+#: Project options compared between baseline and final run, besides the modules loaded. Not
+#: `testMatch` / `testRegex`: their defaults change between jest majors (30 adds mjs/cjs/mts/
+#: cts), and a narrowed selection already fails (a) and (b) (a P0 test missing from the final
+#: run counts as failing).
 DISCOVERY_KEYS: Final = (
     "rootDir",
     "roots",
-    "testMatch",
-    "testRegex",
     "testPathIgnorePatterns",
     "modulePaths",
     "moduleNameMapper",
@@ -127,7 +128,8 @@ def _documents(text: str) -> Iterator[Any]:
                 pass
             else:
                 yield value
-                position = end
+                next_line = text.find("\n", end)  # the next value must start a line too
+                position = len(text) if next_line == -1 else next_line + 1
                 continue
         position = line_end + 1
 
@@ -216,10 +218,13 @@ def parse_jest_show_config(
     exit_code: int,
     workdir: str = WORKDIR,
 ) -> ResolvedConfig:
-    """The tree files `command` (the test command with `--showConfig`) says a test run loads.
-    `paths` is the base tree's file list (the host's walk, §9.5). Raises `ShowConfigError`
-    when the command failed, or its output is not exactly one jest document with at least one
-    project, every project rooted in the workspace, in the shapes jest prints."""
+    """The tree files a test run loads, from the output and exit code of `command` run with
+    `--showConfig`. `command` is the plain test command the run judges (`npm test`, not
+    `show_config_invocation`'s string): `build_classifier` waives only when it equals the
+    judged `test_cmd`. `paths` is the base tree's file list (the host's walk, §9.5). Raises
+    `ShowConfigError` when the command failed, or its output is not exactly one jest document
+    with at least one project, every project rooted in the workspace, in the shapes jest
+    prints."""
     if exit_code != 0:
         raise ShowConfigError(f"the command exited with {exit_code}")
     if len(output.encode("utf-8", "replace")) > MAX_OUTPUT_BYTES:

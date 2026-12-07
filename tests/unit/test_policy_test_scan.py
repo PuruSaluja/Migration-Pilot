@@ -1120,3 +1120,43 @@ def test_a_config_importing_a_package_of_this_repo_is_recorded(spec: str, local:
     assert [(w.kind, w.blocking) for w in found.warnings] == (
         [(ScanIssue.WORKSPACE_IMPORT, False)] if local else []
     )
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "require(path.resolve('config/jest.base.js'))",  # resolved from the working directory
+        "require(path.join('config', 'jest.base'))",  # no extension, but config/ is a repo dir
+        "require(name)",  # const name = 'config/jest.base'
+        "require(path.resolve('generated/setup.js'))",  # not in the tree: still a path
+    ],
+)
+def test_a_computed_name_that_may_be_a_repo_path_blocks(call: str) -> None:
+    found = full(
+        {
+            "jest.config.js": (
+                "const path = require('path');\nconst name = 'config/jest.base';\n"
+                f"module.exports = {call};"
+            ),
+            "config/jest.base.js": "module.exports = { setupFiles: load() };",
+        }
+    )
+    assert [(w.kind, w.key, w.blocking) for w in found.warnings] == [
+        (ScanIssue.UNREAD_VALUE, "import", True)
+    ]
+
+
+def test_a_module_shared_through_a_later_path_gets_both_runners() -> None:
+    # shared.js is reached from jest first (and passes jest on to child.js) before vitest
+    # reaches it through mid.js: child.js must end up with both runners, so no jest waiver.
+    found = full(
+        {
+            "jest.config.js": "module.exports = require('./shared.js');",
+            "vitest.config.mjs": "import m from './mid.js'; export default m;",
+            "mid.js": "module.exports = require('./shared.js');",
+            "shared.js": "module.exports = require('./child.js');",
+            "child.js": "module.exports = { setupFiles: load() };",
+        }
+    )
+    [warning] = [w for w in found.warnings if w.path == "child.js"]
+    assert (warning.kind, warning.runner) == (ScanIssue.UNREAD_VALUE, None)

@@ -201,6 +201,7 @@ def test_a_jest_upgrade_alone_does_not_change_the_comparable_form() -> None:
     upgraded["globalConfig"]["testPathPatterns"] = upgraded["globalConfig"].pop("testPathPattern")
     project = upgraded["configs"][0]
     project["fakeTimers"] = {"enableGlobally": True}  # a renamed default
+    project["testMatch"] = ["**/__tests__/**/*.?([mc])[jt]s?(x)"]  # jest 30's default
     project["cacheDirectory"] = "/cache/jest_other"
     project["testRunner"] = "/workspace/node_modules/.pnpm/jest-circus@30.0.0/x/runner.js"
     project["transform"].append(["^.+\\.ts$", "/workspace/node_modules/.pnpm/ts-jest@30/i.js", {}])
@@ -213,7 +214,6 @@ def test_a_jest_upgrade_alone_does_not_change_the_comparable_form() -> None:
     ("key", "change"),
     [
         ("testPathIgnorePatterns", lambda v: [*v, "/slow/"]),
-        ("testMatch", lambda v: v[:1]),
         ("roots", lambda v: ["/workspace/src"]),
         ("moduleNameMapper", lambda v: [*v, ["^x$", "/workspace/tools/stub.js"]]),
         ("moduleNameMapper", lambda v: [*v, ["\\.css$", "identity-obj-proxy"]]),
@@ -356,6 +356,14 @@ def test_single_line_noise_counts_as_a_second_document() -> None:
     noise = json.dumps({"configs": [{"rootDir": "/workspace"}], "globalConfig": {}, "version": "1"})
     with pytest.raises(ShowConfigError, match="found 2"):
         parse(noise + "\n" + document([{}]))
+
+
+def test_a_document_starting_mid_line_is_not_read() -> None:
+    decoy = json.dumps({"configs": [{"rootDir": "/workspace"}], "globalConfig": {}, "version": "1"})
+    real = document([{"setupFiles": ["/workspace/s.js"]}])
+    assert parse("{}" + decoy + "\n" + real, "s.js").files == {"s.js"}  # one document, not two
+    with pytest.raises(ShowConfigError, match="found 0"):
+        parse("{}" + decoy)
 
 
 def test_npm_banner_and_other_lines_around_the_document_are_skipped() -> None:

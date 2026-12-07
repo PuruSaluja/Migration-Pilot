@@ -272,6 +272,7 @@ class _Found:
     follows: list[tuple[str, _Value]] = field(default_factory=list)  # preset / imports
     mentions: list[str] = field(default_factory=list)  # setup options used but not read
     bare: list[str] = field(default_factory=list)  # modules imported by package name
+    computed: list[str] = field(default_factory=list)  # computed names without a leading dot
     package_name: str | None = None  # a package.json's `name`
 
     def _check(self) -> None:
@@ -565,17 +566,30 @@ def _member_key(node: Node | None, allowed: frozenset[str]) -> str | None:
 _ASSIGNED_KEYS: Final = SETUP_KEYS | ROOT_KEYS | {PRESET_KEY}
 
 
-def _follow_import(found: _Found, values: list[_Value]) -> None:
+def _follow_import(found: _Found, values: list[_Value], *, computed: bool = False) -> None:
     """Relative names are followed as config modules, package names recorded (`bare`), and
-    what cannot be read is followed as unread (it blocks)."""
+    what cannot be read is followed as unread (it blocks). A computed name without a leading
+    dot (`path.resolve('config/x.js')`) may be a repo path rather than a package: it is kept
+    in `computed` for `setup_files` to decide against the tree."""
     follow: list[_Value] = []
     for value in values:
         if isinstance(value, _Name) and not value.text.startswith("."):
-            found.bare.append(value.text)
+            (found.computed if computed else found.bare).append(value.text)
         else:
             follow.append(_Here(value.text) if isinstance(value, _Name) else value)
     if follow:
         found.add_follow("import", follow)
+
+
+def _may_be_repo_path(name: str, here: str, paths: frozenset[str]) -> bool:
+    """A computed module name that could name a repo file rather than a package: an absolute
+    path, a file extension, or a first part that is a file or directory next to the config or
+    at the root."""
+    if name.startswith("/") or name.lower().endswith(EXTENSIONS):
+        return True
+    first = name.split("/", 1)[0]
+    candidates = {posixpath.join(here, first) if here else first, first}
+    return any(p in candidates or p.startswith(tuple(c + "/" for c in candidates)) for p in paths)
 
 
 def _package_of(spec: str) -> str:
@@ -618,7 +632,7 @@ def _from_code(source: str, path: str, found: _Found, *, follow_imports: bool) -
                     _follow_import(found, [_Name(spec)])
             elif (argument := _import_argument(node)) is not None:
                 if follow_imports:  # a computed name: follow what can be read, block on the rest
-                    _follow_import(found, evaluator.values(argument))
+                    _follow_import(found, evaluator.values(argument), computed=True)
             else:
                 fn = node.child_by_field_name("function")
                 prop = fn.child_by_field_name("property") if fn is not None else None
@@ -792,6 +806,7 @@ def setup_files(tree: TreeReader) -> SetupScan:
     configs: set[str] = set()
     package_names: set[str] = set()
     bare: dict[str, list[str]] = {}
+    edges: list[tuple[str, str]] = []  # (config, module it follows)
     read = 0
     while queue:
         config, hops = queue.pop(0)
@@ -821,8 +836,22 @@ def setup_files(tree: TreeReader) -> SetupScan:
             and isinstance(v, _Name)
             and not v.text.strip().startswith((".", "/", "<rootDir>"))
         ]
-        if found.bare or presets:
-            bare[config] = [*found.bare, *presets]
+        computed_packages: list[str] = []
+        for name in found.computed:
+            if _may_be_repo_path(name, posixpath.dirname(config), paths):
+                warnings.append(
+                    _warning(
+                        ScanIssue.UNREAD_VALUE,
+                        config,
+                        f"{config}: loads a computed module name {name!r} that may be a repo "
+                        "path (resolved from the working directory); it is not followed",
+                        "import",
+                    )
+                )
+            else:
+                computed_packages.append(name)
+        if found.bare or presets or computed_packages:
+            bare[config] = [*found.bare, *presets, *computed_packages]
         here = posixpath.dirname(config)
         roots: list[str] = []
         for root in found.roots:
@@ -874,12 +903,23 @@ def setup_files(tree: TreeReader) -> SetupScan:
                 if _NEVER_FOLLOWED.match(posixpath.basename(target)) is not None:
                     continue
                 runners.setdefault(target, set()).update(runners[config])
+                edges.append((config, target))
                 if _NOT_A_CONFIG.match(posixpath.basename(target)) is None:
                     configs.add(target)
                 if target not in seen:
                     seen.add(target)
                     queue.append((target, hops + 1))
 
+    # A module reached first from one runner's configs may be reached later through a module
+    # another runner also loads: spread the runners along the follow edges until nothing
+    # changes, so a shared module is never labelled with one runner only.
+    changed = True
+    while changed:
+        changed = False
+        for parent, child in edges:
+            if not runners[parent] <= runners[child]:
+                runners[child] |= runners[parent]
+                changed = True
     importers: set[str] = set()
     for config, specs in sorted(bare.items()):
         local = sorted({_package_of(x) for x in specs} & package_names)
