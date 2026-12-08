@@ -683,15 +683,19 @@ def test_what_cannot_be_read_blocks(source: str, kind: ScanIssue) -> None:
     assert kind in {w.kind for w in build.blocking}
 
 
-def test_what_is_not_a_repo_file_does_not_block() -> None:
+def test_what_is_not_a_repo_file_does_not_block_but_a_missing_target_does() -> None:
+    """P2-15c: the runner fails on a missing setup file, so in a green baseline a missing
+    target means the scan resolved the name wrongly and may have missed the real file."""
     found = full(
         {
             "jest.config.js": "module.exports = "
             "{ setupFiles: ['../out.js', './missing.js', 'pkg'] };",
         }
     )
-    assert {w.kind for w in found.warnings} == {ScanIssue.OUTSIDE, ScanIssue.MISSING}
-    assert not any(w.blocking for w in found.warnings)
+    assert {(w.kind, w.blocking) for w in found.warnings} == {
+        (ScanIssue.OUTSIDE, False),
+        (ScanIssue.MISSING, True),
+    }
 
 
 def test_a_config_that_is_itself_a_test_fixture_never_blocks() -> None:
@@ -915,7 +919,7 @@ def test_presets_stop_after_two_hops_and_a_missing_one_is_reported() -> None:
     assert found.configs == {"p1/base.js", "p2/base.js"}
     assert found.files == {"s0.js", "p1/s1.js", "p2/s2.js"}
     kinds = {w.kind: w.blocking for w in found.warnings}
-    assert kinds == {ScanIssue.MISSING: False, ScanIssue.TOO_FAR: True}  # p3 is never silent
+    assert kinds == {ScanIssue.MISSING: True, ScanIssue.TOO_FAR: True}  # p3 is never silent
 
 
 # ---------------------------------------------------------------- second review (#1-#8)

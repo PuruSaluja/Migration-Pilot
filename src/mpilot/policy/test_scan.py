@@ -28,8 +28,18 @@ loads test code may have been missed are `blocking` (a config that cannot be rea
 setup option that cannot be read without running the config, too many configs, nesting or
 values past the caps), and the baseline must stop on those (SPEC §11.2). A config that is itself
 a test file (a fixture under `tests/`) never blocks: everything in it is gated already.
-Targets outside the tree or missing from it are reported but do not block: they are not repo
-files.
+A target that should be a repo file but is missing from the tree blocks (`missing`: the scan
+may be reading the path wrong); a target outside the tree is reported but does not block, and a
+target inside installed packages (`node_modules/`, `.yarn/`) or named as a package is silent:
+neither is a repo file.
+
+- **Configs named by other configs and by scripts** (P2-15c): `-c`/`--config` (jest, vitest),
+  `--projects` (jest), `--workspace` (vitest) and `--config` (mocha; its `-c` is color) in
+  package.json scripts, per command (`a && b` are two), including flags a package manager
+  passes to the script it calls (`npm test -- -c x`); jest `projects`, vitest `test.projects`
+  / `test.workspace`, a vitest workspace file's array and a project's `extends`. A config
+  reached this way is read in full and follows its own imports; a vite config's `test` section
+  built elsewhere (a variable, a call, a spread) blocks.
 
 When jest's own resolved config is available (`policy/runner_config.py`, `jest --showConfig`
 run at baseline), `build_classifier(resolved=...)` adds the files it names, and a blocking
@@ -49,6 +59,7 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+import shlex
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -83,6 +94,33 @@ SETUP_KEYS: Final = frozenset(
 ROOT_KEYS: Final = frozenset({"rootDir", "root"})
 #: The option that loads another config (jest).
 PRESET_KEY: Final = "preset"
+#: Options that name more config files: jest/vitest `projects` (paths, globs, inline objects)
+#: and a vitest project's `extends`.
+PROJECT_KEYS: Final = frozenset({"projects", "extends", "workspace"})
+#: Keys whose string value is a vitest workspace file (its exported array names projects).
+WORKSPACE_KEYS: Final = frozenset({"workspace", "--workspace"})
+#: How a script names config files, per runner: `-c x`, `--config x`, `--config=x`; jest's
+#: `--projects a b`; vitest's `--workspace x`. mocha's `-c` is `--color`.
+CONFIG_FLAG_KEY: Final = "--config"
+_RUNNER_FLAGS: Final[Mapping[str, Mapping[str, str]]] = {
+    "jest": {"-c": "--config", "--config": "--config", "--projects": "--projects"},
+    "vitest": {"-c": "--config", "--config": "--config", "--workspace": "--workspace"},
+    "mocha": {"--config": "--config"},
+}
+_ALL_FLAGS: Final = re.compile(r"(?:^|\s)(?:-c|--config|--projects|--workspace)(?:=|\s|$)")
+_SCRIPT_RUNNER: Final = re.compile(r"\b(jest|vitest|mocha)\b")
+_PACKAGE_MANAGERS: Final = frozenset({"npm", "pnpm", "yarn"})
+#: Package-manager options and commands that run a script of another package or directory
+#: (`npm -w a test`, `pnpm --filter a test`, `yarn workspace a test`).
+_PM_ELSEWHERE: Final = frozenset(
+    {"-w", "--workspace", "-ws", "--workspaces", "-F", "--filter", "-C", "--dir", "--prefix"}
+    | {"--cwd", "-r", "--recursive", "workspace", "workspaces"}
+)
+_ANY_RUNNER_FLAG: Final = frozenset(f for flags in _RUNNER_FLAGS.values() for f in flags)
+_GLOB_CHARS: Final = re.compile(r"[*?\[{]")
+#: Glob forms `_glob_regex` does not expand: extglobs, ranges, and braces holding a path, a
+#: glob or another brace. They block rather than under-match.
+_UNSUPPORTED_GLOB: Final = re.compile(r"[@!+*?]\(|\{[^}]*(?:[/*?\[{]|\.\.)[^}]*\}")
 #: Config files read, by name at any depth (outside node_modules), ignoring case.
 SCANNED_NAMES: Final = (
     "package.json",
@@ -131,6 +169,13 @@ _VITEST_NAMES = re.compile(
     "|".join(translate(p) for p in ("vitest.*", "vite.config.*", "vite.*.config.*")),
     re.IGNORECASE,
 )
+_VITE_NAMES = re.compile(
+    "|".join(translate(p) for p in ("vite.config.*", "vite.*.config.*")), re.IGNORECASE
+)
+_WORKSPACE_NAMES = re.compile(translate("vitest.workspace.*"), re.IGNORECASE)
+_PRESET_NAMES = re.compile(
+    "|".join(translate(p) for p in ("jest.preset.*", "jest-preset.*")), re.IGNORECASE
+)
 #: Config files read at most (scanned by name plus followed); past it the scan blocks. Nx
 #: monorepos have hundreds of jest configs.
 MAX_CONFIG_FILES: Final = 2000
@@ -140,6 +185,14 @@ MAX_DEPTH: Final = 32
 #: How node resolves a name without an extension, in order.
 EXTENSIONS: Final = (".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".mts", ".cts", ".json")
 _SKIP_DIRS: Final = frozenset({"node_modules"})
+#: The TypeScript sources an ESM import of an emitted file may name (`./shared.js` for
+#: `shared.ts`), which vite and ts-node resolve.
+_TS_SOURCES: Final[Mapping[str, tuple[str, ...]]] = {
+    ".js": (".ts", ".tsx"),
+    ".jsx": (".tsx",),
+    ".mjs": (".mts",),
+    ".cjs": (".cts",),
+}
 _FAILED_IMPORT: Final = re.compile(r"^unittest\.loader\.(?:_FailedTest|ModuleImportFailure)\.")
 _SUBTEST: Final = re.compile(r" \(.*\)$")
 #: Configs inside these directories are test fixtures (data a test feeds to the tool under
@@ -155,7 +208,7 @@ class ScanIssue(StrEnum):
     TOO_DEEP = "too_deep"  # nesting or values past MAX_DEPTH / MAX_VALUES
     TOO_FAR = "too_far"  # config modules loaded past MAX_HOPS
     OUTSIDE = "outside"  # a target outside the tree
-    MISSING = "missing"  # a target that is not in the tree
+    MISSING = "missing"  # a target that is not in the tree (the runner would fail on it)
     NAMED_MISSING = "named_missing"  # a `named` path that is not in the tree
     UNTRACKED = "untracked"  # the runner loads a workspace file that is not in the base tree
     WORKSPACE_IMPORT = "workspace_import"  # a config imports a package of this repo by name
@@ -171,12 +224,13 @@ BLOCKING_ISSUES: Final = frozenset(
         ScanIssue.TOO_DEEP,
         ScanIssue.TOO_FAR,
         ScanIssue.UNTRACKED,
+        ScanIssue.MISSING,
     }
 )
 #: Blocking issues jest's resolved config can stand in for: a setup option's value or use that
 #: could not be read, in a jest config. Never one about the config modules a config loads
 #: (`preset`, imports, too far: jest does not print those), its root, or the config as a whole.
-_WAIVABLE: Final = frozenset({ScanIssue.UNREAD_VALUE, ScanIssue.UNREAD_MENTION})
+_WAIVABLE: Final = frozenset({ScanIssue.UNREAD_VALUE, ScanIssue.UNREAD_MENTION, ScanIssue.MISSING})
 
 
 @dataclass(frozen=True)
@@ -200,7 +254,7 @@ class SetupScan:
     files: frozenset[str]
     warnings: tuple[ScanWarning, ...] = ()
     configs: frozenset[str] = frozenset()  # config modules loaded by a jest/vitest config
-    #: Configs that import a package of this repo by name (not read; P2-15c).
+    #: Configs that import a package of this repo by name (not read; P2-15f).
     workspace_imports: frozenset[str] = frozenset()
 
 
@@ -274,9 +328,12 @@ class _Found:
     bare: list[str] = field(default_factory=list)  # modules imported by package name
     computed: list[str] = field(default_factory=list)  # computed names without a leading dot
     package_name: str | None = None  # a package.json's `name`
+    projects: list[tuple[str, _Value]] = field(default_factory=list)  # config files named
+    #: (runner, flag, value) from package.json scripts; value None when it cannot be read
+    config_args: list[tuple[str, str, str | None]] = field(default_factory=list)
 
     def _check(self) -> None:
-        if len(self.values) + len(self.roots) + len(self.follows) > MAX_VALUES:
+        if len(self.values) + len(self.roots) + len(self.follows) + len(self.projects) > MAX_VALUES:
             raise _TooMuchError(f"more than {MAX_VALUES} values")
 
     def add(self, key: str, values: list[_Value]) -> None:
@@ -289,6 +346,10 @@ class _Found:
 
     def add_follow(self, key: str, values: list[_Value]) -> None:
         self.follows.extend((key, v) for v in values)
+        self._check()
+
+    def add_project(self, key: str, values: list[_Value]) -> None:
+        self.projects.extend((key, v) for v in values)
         self._check()
 
 
@@ -313,11 +374,148 @@ def _from_json(data: Any, found: _Found, depth: int = 0) -> None:
                 found.add_root(
                     [_Name(value) if isinstance(value, str) else _Unread(json.dumps(value)[:60])]
                 )
+            elif key in PROJECT_KEYS:
+                _json_projects(key, value, found, depth + 1)
             else:
                 _from_json(value, found, depth + 1)
     elif isinstance(data, list):
         for item in data:
             _from_json(item, found, depth + 1)
+
+
+def _json_projects(key: str, value: Any, found: _Found, depth: int) -> None:
+    """`projects` / `extends` entries: a path or glob names config files, an inline object is
+    a config of its own (read in place), `true`/`false` names nothing."""
+    for item in value if isinstance(value, list) else [value]:
+        if isinstance(item, str):
+            found.add_project(key, [_Name(item)])
+        elif isinstance(item, dict):
+            _from_json(item, found, depth + 1)
+        elif not isinstance(item, bool):
+            found.add_project(key, [_Unread(json.dumps(item)[:60])])
+
+
+def _runner_at(tokens: list[str]) -> tuple[str, int] | None:
+    """The runner a command runs and its position: the first token that is jest, vitest or
+    mocha (or a path ending in one: `node_modules/.bin/jest`, `.../jest.js`)."""
+    for i, token in enumerate(tokens):
+        name = posixpath.basename(token).partition("@")[0].removesuffix(".js")
+        name = name.removesuffix(".mjs")
+        if name in _RUNNER_FLAGS:
+            return name, i
+    return None
+
+
+def _called_script(tokens: list[str]) -> tuple[str, int] | None:
+    """This package's script a package-manager command runs (`tokens[0]`) and the position
+    after it: `npm test`, `npm run x`, `pnpm x`, `yarn run x`. None when that cannot be told: an
+    option before the name, or a script of another package or directory (`_PM_ELSEWHERE`)."""
+    own = tokens[: tokens.index("--")] if "--" in tokens else tokens
+    if any(token.partition("=")[0] in _PM_ELSEWHERE for token in own):
+        return None
+    i = 1
+    if i < len(tokens) and tokens[i] in ("run", "run-script"):
+        i += 1
+    if i >= len(tokens) or tokens[i].startswith("-"):
+        return None
+    name = {"t": "test", "tst": "test"}.get(tokens[i], tokens[i])
+    return name, i + 1
+
+
+def _flag_values(runner: str, tokens: list[str], start: int) -> Iterator[tuple[str, str | None]]:
+    """(flag, value) for each config-naming flag of `runner` in `tokens[start:]`."""
+    flags = _RUNNER_FLAGS[runner]
+    i = start
+    while i < len(tokens):
+        name, eq, inline = tokens[i].partition("=")
+        canonical = flags.get(name)
+        i += 1
+        if canonical is None:
+            continue
+        if eq:
+            yield canonical, inline
+            continue
+        taken = 0
+        while i < len(tokens) and not tokens[i].startswith("-"):
+            yield canonical, tokens[i]
+            i += 1
+            taken += 1
+            if canonical != "--projects":  # only --projects takes several values
+                break
+        if taken == 0:
+            yield canonical, None  # a flag whose value is not there to read
+
+
+def _passes_runner_flag(tokens: list[str]) -> bool:
+    """Whether a package-manager command passes a runner's config flag on to the script it
+    runs: npm passes what follows `--`; yarn and pnpm pass the words after the script name."""
+    if "--" in tokens:
+        passed = tokens[tokens.index("--") + 1 :]
+    else:
+        passed = [] if tokens[0] == "npm" else tokens[1:]
+    return any(token.partition("=")[0] in _ANY_RUNNER_FLAG for token in passed)
+
+
+def _commands(script: str) -> list[list[str]] | None:
+    """The commands of a script as shell words: split at `&&`, `||`, `;`, `|`, `&`,
+    parentheses, redirections and newlines outside quotes. None when its quotes do not
+    balance."""
+    commands: list[list[str]] = []
+    for line in script.splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        current: list[str] = []
+        try:
+            for word in lexer:
+                if word and all(c in lexer.punctuation_chars for c in word):
+                    commands.append(current)
+                    current = []
+                else:
+                    current.append(word)
+        except ValueError:  # unbalanced quotes
+            return None
+        commands.append(current)
+    return [c for c in commands if c]
+
+
+def _script_config_args(scripts: Any, found: _Found) -> None:
+    """Config files named by `-c` / `--config` / `--projects` / `--workspace` in package.json
+    scripts, per command (`a && b` are two commands). A package-manager call to another script
+    (`npm test -- -c x`) passes its flags to that script's runner; when that is not one runner,
+    the flag cannot be placed and blocks."""
+    if not isinstance(scripts, dict):
+        return
+    texts = {k: v for k, v in scripts.items() if isinstance(k, str) and isinstance(v, str)}
+    for script in texts.values():
+        if not _ALL_FLAGS.search(script):
+            continue
+        commands = _commands(script)
+        if commands is None:  # unbalanced quotes: the flag's command cannot be told
+            found.config_args.append(("", CONFIG_FLAG_KEY, None))
+            continue
+        for tokens in commands:
+            if not any(word.partition("=")[0] in _ANY_RUNNER_FLAG for word in tokens):
+                continue
+            if (direct := _runner_at(tokens)) is not None:
+                runner, at = direct
+                found.config_args.extend(
+                    (runner, f, v) for f, v in _flag_values(runner, tokens, at + 1)
+                )
+            elif tokens[0] not in _PACKAGE_MANAGERS:
+                continue
+            elif (called := _called_script(tokens)) is None:
+                if _passes_runner_flag(tokens):  # to a script this scan cannot place
+                    found.config_args.append(("", CONFIG_FLAG_KEY, None))
+            else:
+                name, after = called
+                runners = set(_SCRIPT_RUNNER.findall(texts.get(name, "")))
+                if len(runners) == 1:
+                    runner = runners.pop()
+                    found.config_args.extend(
+                        (runner, f, v) for f, v in _flag_values(runner, tokens, after)
+                    )
+                elif runners:
+                    found.config_args.append(("", CONFIG_FLAG_KEY, None))
 
 
 # ---------------------------------------------------------------- JS/TS configs (tree-sitter)
@@ -563,7 +761,7 @@ def _member_key(node: Node | None, allowed: frozenset[str]) -> str | None:
     return key if key in allowed else None
 
 
-_ASSIGNED_KEYS: Final = SETUP_KEYS | ROOT_KEYS | {PRESET_KEY}
+_ASSIGNED_KEYS: Final = SETUP_KEYS | ROOT_KEYS | PROJECT_KEYS | {PRESET_KEY}
 
 
 def _follow_import(found: _Found, values: list[_Value], *, computed: bool = False) -> None:
@@ -598,12 +796,117 @@ def _package_of(spec: str) -> str:
     return "/".join(parts[:2]) if spec.startswith("@") else parts[0]
 
 
-def _from_code(source: str, path: str, found: _Found, *, follow_imports: bool) -> None:
+def _code_projects(evaluator: _Evaluator, node: Node, depth: int = 0) -> list[_Value]:
+    """The config files a `projects` / `extends` value or a workspace array names: inline
+    objects are configs of their own (their options are read in place) and booleans name
+    nothing; a constant is followed; anything else must be readable as a path."""
+    if depth > MAX_DEPTH:
+        raise _TooMuchError(f"nested deeper than {MAX_DEPTH}")
+    if node.type in ("object", "true", "false", "comment"):
+        return []
+    if node.type == "array":
+        out: list[_Value] = []
+        for child in node.named_children:
+            out.extend(_code_projects(evaluator, child, depth + 1))
+        return out
+    if node.type == "call_expression":  # defineProject({...}), defineConfig({...})
+        fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+        params = [a for a in args.named_children if a.type != "comment"] if args else []
+        if fn is not None and _text(fn) in _DEFINE_CALLS and len(params) == 1:
+            return _code_projects(evaluator, params[0], depth + 1)
+    if node.type in ("identifier", "shorthand_property_identifier") and (
+        target := evaluator.constants.get(_text(node))
+    ):
+        return _code_projects(evaluator, target, depth + 1)
+    return evaluator.values(node, depth)
+
+
+#: TypeScript and grouping around a value that do not change it.
+_WRAPPERS: Final = frozenset(
+    {"parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"}
+)
+
+
+def _unwrapped(node: Node | None) -> Node | None:
+    """`node` without the parentheses and type assertions around it."""
+    while node is not None and node.type in _WRAPPERS and node.named_children:
+        node = node.named_children[0]
+    return node
+
+
+#: Value shapes that are built from something else (vite `test` sections).
+_BUILT_ELSEWHERE: Final = frozenset(
+    {
+        "identifier",
+        "call_expression",
+        "member_expression",
+        "subscript_expression",
+        "await_expression",
+        "ternary_expression",
+        "binary_expression",
+        "new_expression",
+    }
+)
+
+#: Helpers that return their one argument unchanged (vitest, vite).
+_DEFINE_CALLS: Final = frozenset(
+    {"defineWorkspace", "defineProject", "defineConfig", "mergeConfig"}
+)
+
+
+def _workspace_array(node: Node) -> Node | None:
+    """The array a vitest workspace file exports: `export default [...]`,
+    `export default defineWorkspace([...])`, `module.exports = [...]`."""
+    if node.type == "export_statement":
+        if not any(c.type == "default" for c in node.children):
+            return None
+        value = node.child_by_field_name("value") or next(
+            (c for c in node.named_children if c.type not in ("comment", "decorator")), None
+        )
+    elif node.type == "assignment_expression" and _text(
+        node.child_by_field_name("left") or node
+    ) in ("module.exports", "exports.default"):
+        value = node.child_by_field_name("right")
+    else:
+        return None
+    while value is not None and value.type == "call_expression":
+        fn, args = value.child_by_field_name("function"), value.child_by_field_name("arguments")
+        params = [a for a in args.named_children if a.type != "comment"] if args else []
+        if fn is None or _text(fn) not in _DEFINE_CALLS or len(params) != 1:
+            return value  # built by a call the scan cannot read: it blocks
+        value = params[0]
+    return value
+
+
+def _from_code(
+    source: str,
+    path: str,
+    found: _Found,
+    *,
+    follow_imports: bool,
+    vite: bool = False,
+    workspace: bool = False,
+) -> None:
     parser = tslp.get_parser(_language(path))
     root = parser.parse(source.encode("utf-8")).root_node
     evaluator = _Evaluator(root)
     read: set[tuple[int, int]] = set()  # the setup-option names that were read
+    workspace = workspace or _WORKSPACE_NAMES.match(posixpath.basename(path)) is not None
     for node in _walk(root):
+        if workspace and (array := _workspace_array(node)) is not None:
+            found.add_project("projects", _code_projects(evaluator, array))
+        if vite and node.type == "pair" and _key_name(node.child_by_field_name("key")) == "test":
+            value = _unwrapped(node.child_by_field_name("value"))
+            if value is None or (
+                value.type in _BUILT_ELSEWHERE
+                or (
+                    value.type == "object"
+                    and any(c.type == "spread_element" for c in value.named_children)
+                )
+            ):  # a vite config is app code and its imports are not followed: the test section
+                # must be written out in place (a regex or a string under `test` is a plugin
+                # option, not vitest's section)
+                found.mentions.append("test")
         key: str | None = None
         key_node: Node | None = None
         values: list[Node] = []
@@ -656,6 +959,9 @@ def _from_code(source: str, path: str, found: _Found, *, follow_imports: bool) -
         elif key == PRESET_KEY:
             for value_node in values:
                 found.add_follow(key, evaluator.values(value_node))
+        elif key in PROJECT_KEYS:
+            for value_node in values:
+                found.add_project(key, _code_projects(evaluator, value_node))
     for node in _walk(root):
         if node.type in ("property_identifier", "shorthand_property_identifier", "string"):
             name = _string(node) if node.type == "string" else _text(node)
@@ -683,6 +989,8 @@ def _existing(candidate: str, paths: frozenset[str], *, preset: bool = False) ->
     if preset:
         stems.append(f"{candidate}/jest-preset")
     options = [candidate, *(stem + e for stem in stems for e in EXTENSIONS)]
+    stem, ext = posixpath.splitext(candidate)
+    options.extend(stem + e for e in _TS_SOURCES.get(ext, ()))
     for option in options:
         if option in paths:
             return [option]
@@ -695,10 +1003,30 @@ class _Resolved:
     warning: ScanWarning | None = None
 
 
+def _anywhere(rest: str, paths: frozenset[str]) -> list[str]:
+    """Every tree file `<rootDir>/rest` could be, whatever the root: used for presets and the
+    modules they load, whose `<rootDir>` is the root of whichever project uses them."""
+    rest = posixpath.normpath(rest)
+    if rest.startswith(("../", "/")) or rest in ("", ".", ".."):
+        return []
+    stems = [rest, f"{rest}/index"]
+    options = {rest, *(stem + e for stem in stems for e in EXTENSIONS)}
+    return sorted(p for p in paths if p in options or any(p.endswith("/" + o) for o in options))
+
+
 def _resolve(
-    config: str, key: str, value: _Value, roots: list[str], paths: frozenset[str]
+    config: str,
+    key: str,
+    value: _Value,
+    roots: list[str],
+    paths: frozenset[str],
+    *,
+    anywhere: bool = False,
 ) -> _Resolved:
-    """The tree files one value of one option names."""
+    """The tree files one value of one option names. With `anywhere` (a preset, or a module a
+    config loads), a `<rootDir>` or `./` option value is also looked up under every directory:
+    jest resolves both from the root of whichever project uses the preset. A `require`/`import`
+    is not: node resolves it next to the file."""
     here = posixpath.dirname(config)
     if isinstance(value, _Unread):
         return _Resolved(
@@ -727,15 +1055,120 @@ def _resolve(
             outside = True
         elif target:
             found.extend(_existing(target, paths, preset=key == PRESET_KEY))
+    if anywhere and key != "import" and not outside and text.startswith(("<rootDir>", "./")):
+        found.extend(_anywhere(rest, paths))  # every project using it, not only the nearest
     if found:
         return _Resolved(tuple(sorted(set(found))))
     if outside:
         message = f"{config}: {key} names {text!r}, outside the tree; ignored"
         return _Resolved((), _warning(ScanIssue.OUTSIDE, config, message, key))
+    if _is_package_path(rest):
+        return _Resolved(())  # installed package code (`<rootDir>/node_modules/...`)
     if is_path:
         message = f"{config}: {key} names {text!r}, which is not in the tree"
         return _Resolved((), _warning(ScanIssue.MISSING, config, message, key))
     return _Resolved(())  # a package name (`@testing-library/jest-dom`, `ts-jest`)
+
+
+def _is_package_path(path: str) -> bool:
+    """A path into installed packages, which are not repo files (as for `--showConfig`)."""
+    parts = posixpath.normpath(path).split("/")
+    return "node_modules" in parts or parts[0] == ".yarn"
+
+
+def _glob_regex(pattern: str) -> re.Pattern[str]:
+    """A path glob as jest and vitest write them: `**` crosses directories, `*` and `?` do
+    not, `{a,b}` alternates, `[...]` is a class (`[!...]` negated)."""
+    out: list[str] = []
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:[^/]+/)*")
+            i += 3
+            continue
+        if pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+            continue
+        c = pattern[i]
+        if c == "*":
+            out.append("[^/]*")
+        elif c == "?":
+            out.append("[^/]")
+        elif c == "{" and (end := pattern.find("}", i)) != -1:
+            options = pattern[i + 1 : end].split(",")
+            out.append("(?:" + "|".join(re.escape(o) for o in options) + ")")
+            i = end + 1
+            continue
+        elif c == "[" and (end := pattern.find("]", i)) > i + 1:
+            body = pattern[i + 1 : end]
+            negated = body[0] in "!^"
+            members = re.escape(body[1:] if negated else body).replace("\\-", "-")
+            out.append(f"[{'^/' if negated else ''}{members}]")
+            i = end + 1
+            continue
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return re.compile("".join(out))
+
+
+def _resolve_project(
+    config: str, key: str, value: _Value, roots: list[str], paths: frozenset[str]
+) -> _Resolved:
+    """The config files a `projects` / `extends` / workspace entry names. A directory names
+    nothing more: the configs in it are found by name. A glob is matched against the tree."""
+    if isinstance(value, _Unread):
+        return _Resolved(
+            (),
+            _warning(
+                ScanIssue.UNREAD_VALUE,
+                config,
+                f"{config}: {key} is not a plain path ({value.snippet}); "
+                "the configs it names are not read",
+                key,
+            ),
+        )
+    text = value.text.strip()
+    if text.startswith("!"):  # a negated glob excludes; it names nothing
+        return _Resolved(())
+    if key == "extends" and not text.startswith((".", "/", "<rootDir>")):
+        # vitest resolves a string `extends` as a path from the config's directory
+        # (`configs/base.ts`); when there is no such file it is a plugin option's name
+        # (`plugin:react/recommended`), which names nothing.
+        target = _inside(posixpath.join(posixpath.dirname(config), text))
+        return _Resolved(tuple(_existing(target, paths)) if target else ())
+    if _UNSUPPORTED_GLOB.search(text):
+        message = f"{config}: {key} names {text!r}, a glob form the scan does not expand"
+        return _Resolved((), _warning(ScanIssue.UNREAD_VALUE, config, message, key))
+    here = posixpath.dirname(config)
+    if isinstance(value, _Here):
+        bases, rest = [here], text
+    elif text.startswith("<rootDir>"):
+        bases, rest = [*roots, here], text[len("<rootDir>") :].lstrip("/")
+    else:
+        bases, rest = [here, *roots], text
+    found: set[str] = set()
+    named_any = False
+    for base in dict.fromkeys(bases):
+        target = _inside(posixpath.join(base, rest) if base else rest)
+        if target is None:
+            message = f"{config}: {key} names {text!r}, outside the tree; ignored"
+            return _Resolved((), _warning(ScanIssue.OUTSIDE, config, message, key))
+        if _GLOB_CHARS.search(rest):
+            matcher = _glob_regex(target)
+            found.update(p for p in paths if matcher.fullmatch(p))
+            named_any = True  # a glob that matches nothing names nothing
+        elif target == "" or any(p.startswith(target + "/") for p in paths):
+            named_any = True  # a directory: its configs are found by name
+        else:
+            hits = _existing(target, paths)
+            found.update(hits)
+            named_any = named_any or bool(hits)
+    if found or named_any or _is_package_path(rest):
+        return _Resolved(tuple(sorted(found)))
+    message = f"{config}: {key} names {text!r}, which is not in the tree"
+    return _Resolved((), _warning(ScanIssue.MISSING, config, message, key))
 
 
 def _scanned_configs(paths: frozenset[str]) -> list[str]:
@@ -749,7 +1182,7 @@ def _scanned_configs(paths: frozenset[str]) -> list[str]:
 
 
 def _read_config(
-    tree: TreeReader, config: str, *, follow_imports: bool
+    tree: TreeReader, config: str, *, follow_imports: bool, workspace: bool = False
 ) -> tuple[_Found | None, ScanWarning | None]:
     source = tree.read_text(config)
     if source is None:
@@ -773,12 +1206,25 @@ def _read_config(
             if posixpath.basename(config).lower() == "package.json":
                 if isinstance(data, dict) and isinstance(data.get("name"), str):
                     found.package_name = data["name"]
+                if isinstance(data, dict):
+                    _script_config_args(data.get("scripts"), found)
                 data = data.get("jest") if isinstance(data, dict) else None
                 if not isinstance(data, dict):
                     return found, None
-            _from_json(data, found)
+            is_workspace = workspace or _WORKSPACE_NAMES.match(posixpath.basename(config))
+            if is_workspace and isinstance(data, list):
+                _json_projects("projects", data, found, 0)
+            else:
+                _from_json(data, found)
         else:
-            _from_code(source, config, found, follow_imports=follow_imports)
+            _from_code(
+                source,
+                config,
+                found,
+                follow_imports=follow_imports,
+                vite=_VITE_NAMES.match(posixpath.basename(config)) is not None,
+                workspace=workspace,
+            )
     except (_TooMuchError, RecursionError) as e:  # RecursionError: defence in depth, every
         # recursion above is capped at MAX_DEPTH
         reason = str(e) if isinstance(e, _TooMuchError) else "nested too deep to read"
@@ -807,6 +1253,17 @@ def setup_files(tree: TreeReader) -> SetupScan:
     package_names: set[str] = set()
     bare: dict[str, list[str]] = {}
     edges: list[tuple[str, str]] = []  # (config, module it follows)
+    named_targets: set[str] = set()  # configs a script or a project names: read in full
+    module_targets: set[str] = set()  # modules a config loads (preset, import): preset-like
+    workspace_files: set[str] = set()  # files named as a vitest workspace
+    #: Setup values, resolved after the walk, when every preset-like module is known.
+    pending: list[tuple[str, str, _Value, list[str]]] = []
+
+    def preset_like(config: str) -> bool:
+        """Whether `<rootDir>` and `./` values in `config` belong to the projects using it."""
+        name = posixpath.basename(config)
+        return config in module_targets or _PRESET_NAMES.match(name) is not None
+
     read = 0
     while queue:
         config, hops = queue.pop(0)
@@ -821,8 +1278,15 @@ def setup_files(tree: TreeReader) -> SetupScan:
             )
             break
         read += 1
-        follow = hops > 0 or _FOLLOWED_FROM.match(posixpath.basename(config)) is not None
-        found, problem = _read_config(tree, config, follow_imports=follow)
+        name = posixpath.basename(config)
+        follow = (
+            hops > 0
+            or _FOLLOWED_FROM.match(name) is not None
+            or (config in named_targets and _NOT_A_CONFIG.match(name) is None)
+        )
+        found, problem = _read_config(
+            tree, config, follow_imports=follow, workspace=config in workspace_files
+        )
         if problem is not None:
             warnings.append(problem)
         if found is None:
@@ -837,19 +1301,19 @@ def setup_files(tree: TreeReader) -> SetupScan:
             and not v.text.strip().startswith((".", "/", "<rootDir>"))
         ]
         computed_packages: list[str] = []
-        for name in found.computed:
-            if _may_be_repo_path(name, posixpath.dirname(config), paths):
+        for module in found.computed:
+            if _may_be_repo_path(module, posixpath.dirname(config), paths):
                 warnings.append(
                     _warning(
                         ScanIssue.UNREAD_VALUE,
                         config,
-                        f"{config}: loads a computed module name {name!r} that may be a repo "
+                        f"{config}: loads a computed module name {module!r} that may be a repo "
                         "path (resolved from the working directory); it is not followed",
                         "import",
                     )
                 )
             else:
-                computed_packages.append(name)
+                computed_packages.append(module)
         if found.bare or presets or computed_packages:
             bare[config] = [*found.bare, *presets, *computed_packages]
         here = posixpath.dirname(config)
@@ -866,26 +1330,25 @@ def setup_files(tree: TreeReader) -> SetupScan:
                     )
                 )
                 continue
-            resolved = _inside(posixpath.join(here, root.text) if here else root.text)
+            text = root.text.strip()
+            if text.startswith("<rootDir>"):  # an inline project's root, under its config's
+                text = text[len("<rootDir>") :].lstrip("/") or "."
+            resolved = _inside(posixpath.join(here, text) if here else text)
             if resolved is not None:
                 roots.append(resolved)
         roots = list(dict.fromkeys(roots))
-        for name in sorted(set(found.mentions)):
+        for mention in sorted(set(found.mentions)):
             warnings.append(
                 _warning(
                     ScanIssue.UNREAD_MENTION,
                     config,
-                    f"{config}: {name} is used in a way that cannot be read without running "
+                    f"{config}: {mention} is used in a way that cannot be read without running "
                     "the config (a spread, a call, a computed key); what it loads is not "
                     "classified",
-                    name,
+                    mention,
                 )
             )
-        for key, value in found.values:
-            result = _resolve(config, key, value, roots, paths)
-            files.update(result.files)
-            if result.warning is not None:
-                warnings.append(result.warning)
+        pending.extend((config, key, value, roots) for key, value in found.values)
         if hops >= MAX_HOPS and found.follows:
             warnings.append(
                 _warning(
@@ -895,13 +1358,46 @@ def setup_files(tree: TreeReader) -> SetupScan:
                     f"{MAX_HOPS} steps from a config found by name; they were not read",
                 )
             )
+        # Config files a config or a script names: read in full, as if found by name. A
+        # project inherits its config's runners; a script's `--config` target is the runner's
+        # that the script runs.
+        named: list[tuple[str | None, str, _Resolved]] = [
+            (None, key, _resolve_project(config, key, entry, roots, paths))
+            for key, entry in found.projects
+        ]
+        for script_runner, flag, raw in found.config_args:
+            dynamic = raw is None or not raw or raw[0] == "{" or bool(set(raw) & set("$`%"))
+            flag_value: _Value = _Unread((raw or flag)[:60]) if dynamic else _Here(raw or "")
+            named.append(
+                (script_runner or None, flag, _resolve_project(config, flag, flag_value, [], paths))
+            )
+        for named_runner, key, result in named:
+            if result.warning is not None:
+                warnings.append(result.warning)
+            for target in result.files:
+                named_targets.add(target)
+                if key in WORKSPACE_KEYS:
+                    workspace_files.add(target)
+                if _NOT_A_CONFIG.match(posixpath.basename(target)) is None:
+                    configs.add(target)
+                if named_runner == "mocha":
+                    continue  # a mocha config is a test config; what it loads: P2-15e
+                if named_runner is None:
+                    runners.setdefault(target, set()).update(runners[config])
+                    edges.append((config, target))
+                else:
+                    runners.setdefault(target, set()).add(named_runner)
+                if target not in seen:
+                    seen.add(target)
+                    queue.append((target, 0))
         for key, value in found.follows if hops < MAX_HOPS else ():
-            result = _resolve(config, key, value, roots, paths)
+            result = _resolve(config, key, value, roots, paths, anywhere=preset_like(config))
             if result.warning is not None:
                 warnings.append(result.warning)
             for target in result.files:
                 if _NEVER_FOLLOWED.match(posixpath.basename(target)) is not None:
                     continue
+                module_targets.add(target)
                 runners.setdefault(target, set()).update(runners[config])
                 edges.append((config, target))
                 if _NOT_A_CONFIG.match(posixpath.basename(target)) is None:
@@ -909,6 +1405,15 @@ def setup_files(tree: TreeReader) -> SetupScan:
                 if target not in seen:
                     seen.add(target)
                     queue.append((target, hops + 1))
+
+    # A config's setup values are resolved once every module is known: a config found by name
+    # may also be loaded by another config (a shared base), and then its `<rootDir>` and `./`
+    # names belong to whichever project uses it.
+    for config, key, value, roots in pending:
+        result = _resolve(config, key, value, roots, paths, anywhere=preset_like(config))
+        files.update(result.files)
+        if result.warning is not None:
+            warnings.append(result.warning)
 
     # A module reached first from one runner's configs may be reached later through a module
     # another runner also loads: spread the runners along the follow edges until nothing
