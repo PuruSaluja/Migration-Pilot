@@ -1067,7 +1067,9 @@ def test_a_computed_import_in_a_vite_config_is_app_code_and_not_followed() -> No
             "app.js": "module.exports = { setupFiles: load() };",
         }
     )
-    assert (found.warnings, found.configs) == ((), frozenset())
+    assert found.configs == frozenset()  # neither import is followed
+    # P2-15g: a vite export built from spreads blocks, since its test section may be in them
+    assert [(w.kind, w.key) for w in found.warnings] == [(ScanIssue.UNREAD_MENTION, "test")]
 
 
 def test_both_branches_of_a_conditional_count() -> None:

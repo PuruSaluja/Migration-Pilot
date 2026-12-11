@@ -40,6 +40,11 @@ neither is a repo file.
   / `test.workspace`, a vitest workspace file's array and a project's `extends`. A config
   reached this way is read in full and follows its own imports; a vite config's `test` section
   built elsewhere (a variable, a call, a spread) blocks.
+- **How scripts are read** (P2-15g, `_Scripts`): past variables and wrappers (`cross-env`,
+  `nyc`, `npx`, `node`), inside quoted commands (`sh -c '...'`, `concurrently "..."`), through
+  chains of scripts; command-line setup options (`--setupFiles`) name setup files. A runner
+  option whose destination cannot be told (`cd`, another package, turbo, several runners,
+  `--rootDir`) blocks. A vite config whose export is built elsewhere blocks.
 
 When jest's own resolved config is available (`policy/runner_config.py`, `jest --showConfig`
 run at baseline), `build_classifier(resolved=...)` adds the files it names, and a blocking
@@ -59,7 +64,6 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-import shlex
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -97,26 +101,147 @@ PRESET_KEY: Final = "preset"
 #: Options that name more config files: jest/vitest `projects` (paths, globs, inline objects)
 #: and a vitest project's `extends`.
 PROJECT_KEYS: Final = frozenset({"projects", "extends", "workspace"})
+#: Project keys whose every use must be read (`extends` is too common a word to count).
+_UNREAD_PROJECT_KEYS: Final = frozenset({"projects", "workspace"})
 #: Keys whose string value is a vitest workspace file (its exported array names projects).
 WORKSPACE_KEYS: Final = frozenset({"workspace", "--workspace"})
 #: How a script names config files, per runner: `-c x`, `--config x`, `--config=x`; jest's
 #: `--projects a b`; vitest's `--workspace x`. mocha's `-c` is `--color`.
 CONFIG_FLAG_KEY: Final = "--config"
+
+
+def _with_kebab_case(table: Mapping[str, Mapping[str, str]]) -> dict[str, dict[str, str]]:
+    """`table` with each camelCase option also under its kebab-case name, which jest (yargs)
+    and vitest (cac) both accept: `--setup-files-after-env` is `--setupFilesAfterEnv`."""
+    return {
+        runner: {
+            **flags,
+            **{re.sub(r"(?<=[a-z])([A-Z])", r"-\1", f).lower(): c for f, c in flags.items()},
+        }
+        for runner, flags in table.items()
+    }
+
+
 _RUNNER_FLAGS: Final[Mapping[str, Mapping[str, str]]] = {
-    "jest": {"-c": "--config", "--config": "--config", "--projects": "--projects"},
+    "jest": {
+        "-c": "--config",
+        "--config": "--config",
+        "--projects": "--projects",
+        "--preset": "--preset",
+    },
     "vitest": {"-c": "--config", "--config": "--config", "--workspace": "--workspace"},
     "mocha": {"--config": "--config"},
 }
-_ALL_FLAGS: Final = re.compile(r"(?:^|\s)(?:-c|--config|--projects|--workspace)(?:=|\s|$)")
+#: Command-line options that name setup files, per runner, by their config option's name.
+_SETUP_FLAGS: Final[Mapping[str, Mapping[str, str]]] = _with_kebab_case(
+    {
+        "jest": {
+            **{
+                f"--{key}": f"--{key}"
+                for key in (
+                    "setupFiles",
+                    "setupFilesAfterEnv",
+                    "globalSetup",
+                    "globalTeardown",
+                    "testEnvironment",
+                    "testSequencer",
+                    "snapshotResolver",
+                    "testRunner",
+                    "runner",
+                    "resolver",
+                    "testResultsProcessor",
+                    "reporters",
+                    "filter",
+                    "snapshotSerializers",
+                )
+            },
+            "--env": "--testEnvironment",
+        },
+        "vitest": {
+            "--setupFiles": "--setupFiles",
+            "--globalSetup": "--globalSetup",
+            "--environment": "--environment",
+        },
+    }
+)
+#: Command-line options the scan cannot apply, so they block: a root that moves where names
+#: resolve from, and code-loading options given as inline JSON.
+_ROOT_FLAGS: Final[Mapping[str, Mapping[str, str]]] = _with_kebab_case(
+    {
+        "jest": {
+            "--rootDir": "--rootDir",
+            "--transform": "--transform",
+            "--moduleNameMapper": "--moduleNameMapper",
+            "--haste": "--haste",
+        },
+        "vitest": {"--root": "--root", "-r": "--root"},
+    }
+)
+#: jest's array options, which take every word after them (yargs).
+_MULTI_FLAGS: Final[Mapping[str, frozenset[str]]] = {
+    "jest": frozenset(
+        {"--projects", "--setupFiles", "--setupFilesAfterEnv", "--reporters"}
+        | {"--snapshotSerializers"}
+    )
+}
+
+_SETUP_FLAG_KEYS: Final = frozenset(v for m in _SETUP_FLAGS.values() for v in m.values())
+_ROOT_FLAG_KEYS: Final = frozenset(v for m in _ROOT_FLAGS.values() for v in m.values())
+_FLAG_TABLES: Final = (_RUNNER_FLAGS, _SETUP_FLAGS, _ROOT_FLAGS)
+_ANY_FLAG: Final = frozenset(f for table in _FLAG_TABLES for m in table.values() for f in m)
+#: Each option's canonical name, for messages and keys (`-c` is `--config`).
+_CANONICAL: Final[Mapping[str, str]] = {
+    flag: canonical
+    for table in reversed(_FLAG_TABLES)
+    for m in table.values()
+    for flag, canonical in m.items()
+}
+_ALL_FLAGS: Final = re.compile(
+    r"(?:^|\s|['\"])(?:" + "|".join(sorted(map(re.escape, _ANY_FLAG))) + r")(?:=|\s|$|['\"])"
+)
 _SCRIPT_RUNNER: Final = re.compile(r"\b(jest|vitest|mocha)\b")
-_PACKAGE_MANAGERS: Final = frozenset({"npm", "pnpm", "yarn"})
+_TEST_SCRIPT: Final = re.compile(r"test|spec|e2e", re.IGNORECASE)
+_PACKAGE_MANAGERS: Final = frozenset({"npm", "pnpm", "yarn", "bun"})
+#: Programs that run jest with the options given after `test` (`react-scripts test -c x`).
+_JEST_WRAPPERS: Final = frozenset(
+    {"react-scripts", "craco", "react-app-rewired", "kcd-scripts", "tsdx"}
+)
+#: Test tools other than jest, vitest and mocha: options passed to them are their own.
+_OTHER_RUNNERS: Final = frozenset(
+    {"playwright", "cypress", "ng", "detox", "karma", "wdio", "testcafe", "ava", "tap"}
+    | {"nightwatch", "cucumber-js", "web-test-runner", "wtr"}
+)
+#: Markers `runners_of` adds besides runner names.
+_MOVES: Final = "<moves>"  # a command of the script runs in another directory or package
+_OTHER: Final = "<other>"  # a command of the script runs another test tool
+#: concurrently's `npm:script args`, which runs `npm run script args`.
+_SCRIPT_SHORTHAND: Final = re.compile(r"(npm|yarn|pnpm|bun):(\S.*)", re.DOTALL)
 #: Package-manager options and commands that run a script of another package or directory
 #: (`npm -w a test`, `pnpm --filter a test`, `yarn workspace a test`).
 _PM_ELSEWHERE: Final = frozenset(
     {"-w", "--workspace", "-ws", "--workspaces", "-F", "--filter", "-C", "--dir", "--prefix"}
     | {"--cwd", "-r", "--recursive", "workspace", "workspaces"}
 )
-_ANY_RUNNER_FLAG: Final = frozenset(f for flags in _RUNNER_FLAGS.values() for f in flags)
+#: Package-manager commands that run a package's binary (`pnpm exec jest`).
+_PM_BINARIES: Final = frozenset({"exec", "dlx", "x"})
+#: `NAME=value` before a command, or as a wrapper's argument.
+_ASSIGNMENT: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+#: Commands that run the command given after their own options and variables.
+_WRAPPER_COMMANDS: Final = frozenset(
+    {"cross-env", "env", "dotenv", "dotenvx", "env-cmd", "nyc", "c8", "npx", "pnpx", "bunx"}
+    | {"node", "tsx", "ts-node", "babel-node", "time", "nice", "nohup", "xvfb-run", "with-env"}
+)
+#: Wrapper options that run the command in another directory or package.
+_WRAPPER_MOVES: Final[Mapping[str, frozenset[str]]] = {
+    "npx": frozenset({"-w", "--workspace", "-ws", "--workspaces", "--prefix", "-C"}),
+    "env": frozenset({"-C", "--chdir"}),
+}
+_SHELLS: Final = frozenset({"sh", "bash", "zsh", "dash"})
+#: Tools that run a script in every package and pass it what follows `--`.
+_MONOREPO_TOOLS: Final = frozenset({"turbo", "lerna", "nx"})
+_DIRECTORY_CHANGES: Final = frozenset({"cd", "pushd"})
+#: How deep a quoted command or a chain of scripts is read before the scan blocks.
+MAX_SCRIPT_DEPTH: Final = 4
 _GLOB_CHARS: Final = re.compile(r"[*?\[{]")
 #: Glob forms `_glob_regex` does not expand: extglobs, ranges, and braces holding a path, a
 #: glob or another brace. They block rather than under-match.
@@ -331,6 +456,10 @@ class _Found:
     projects: list[tuple[str, _Value]] = field(default_factory=list)  # config files named
     #: (runner, flag, value) from package.json scripts; value None when it cannot be read
     config_args: list[tuple[str, str, str | None]] = field(default_factory=list)
+    #: (runner, flag, value) of command-line setup options; value None when not there
+    script_values: list[tuple[str, str, str | None]] = field(default_factory=list)
+    #: (flag, why) for script options the scan cannot place: they block
+    script_blocks: list[tuple[str, str]] = field(default_factory=list)
 
     def _check(self) -> None:
         if len(self.values) + len(self.roots) + len(self.follows) + len(self.projects) > MAX_VALUES:
@@ -395,36 +524,87 @@ def _json_projects(key: str, value: Any, found: _Found, depth: int) -> None:
             found.add_project(key, [_Unread(json.dumps(item)[:60])])
 
 
-def _runner_at(tokens: list[str]) -> tuple[str, int] | None:
-    """The runner a command runs and its position: the first token that is jest, vitest or
-    mocha (or a path ending in one: `node_modules/.bin/jest`, `.../jest.js`)."""
-    for i, token in enumerate(tokens):
-        name = posixpath.basename(token).partition("@")[0].removesuffix(".js")
-        name = name.removesuffix(".mjs")
-        if name in _RUNNER_FLAGS:
-            return name, i
-    return None
+def _runner_name(token: str) -> str | None:
+    """The runner a command word runs: `jest`, `jest@29`, `node_modules/.bin/jest`,
+    `node_modules/jest/bin/jest.js`."""
+    name = posixpath.basename(token).partition("@")[0]
+    for suffix in (".js", ".mjs", ".cjs"):
+        name = name.removesuffix(suffix)
+    return name if name in _RUNNER_FLAGS else None
 
 
-def _called_script(tokens: list[str]) -> tuple[str, int] | None:
-    """This package's script a package-manager command runs (`tokens[0]`) and the position
-    after it: `npm test`, `npm run x`, `pnpm x`, `yarn run x`. None when that cannot be told: an
-    option before the name, or a script of another package or directory (`_PM_ELSEWHERE`)."""
-    own = tokens[: tokens.index("--")] if "--" in tokens else tokens
-    if any(token.partition("=")[0] in _PM_ELSEWHERE for token in own):
-        return None
+def _is_option(word: str) -> bool:
+    return word.startswith("-") and word != "--"
+
+
+def _known_command(word: str) -> bool:
+    return (
+        _runner_name(word) is not None
+        or word in _JEST_WRAPPERS
+        or word in _OTHER_RUNNERS
+        or word in _PACKAGE_MANAGERS
+        or word in _WRAPPER_COMMANDS
+        or word in _SHELLS
+        or word in _MONOREPO_TOOLS
+    )
+
+
+def _effective(words: list[str]) -> list[str]:
+    """The command that runs (`_unwrap`)."""
+    return _unwrap(words)[0]
+
+
+def _unwrap(words: list[str]) -> tuple[list[str], bool]:
+    """The command that runs, and whether a wrapper runs it in another directory
+    (`_WRAPPER_MOVES`: `npx -w a`, `env -C a`): past `NAME=value` words and the options of
+    wrappers such as `cross-env`, `nyc -r text`, `dotenv -e .env --`, `npx --yes`,
+    `node --inspect`. A wrapper with no command after it is itself the command
+    (`npx -c 'jest -c x'`: its quoted argument is read as a script)."""
+    moves = False
+    while True:  # each pass drops at least the wrapper's own name
+        i = 0
+        while i < len(words) and _ASSIGNMENT.match(words[i]):
+            i += 1
+        words = words[i:]
+        if not words or words[0] not in _WRAPPER_COMMANDS:
+            return words, moves
+        elsewhere = _WRAPPER_MOVES.get(words[0], frozenset())
+        start, after_option = 0, False
+        for j in range(1, len(words)):
+            word = words[j]
+            if word == "--":
+                start = j + 1
+                break
+            if _ASSIGNMENT.match(word) or _is_option(word):
+                after_option = _is_option(word) and "=" not in word
+                moves = moves or word.partition("=")[0] in elsewhere
+                continue
+            if after_option and not _known_command(word):
+                after_option = False  # the value of the option before it
+                continue
+            start = j
+            break
+        if start == 0:
+            return words, moves
+        words = words[start:]
+
+
+def _called_script(words: list[str]) -> tuple[str, int] | None:
+    """The script a package-manager command (`words[0]`) runs and the position after its
+    name: `npm test`, `npm run x`, `pnpm x`, `yarn run x`. None when an option comes first."""
     i = 1
-    if i < len(tokens) and tokens[i] in ("run", "run-script"):
+    if i < len(words) and words[i] in ("run", "run-script"):
         i += 1
-    if i >= len(tokens) or tokens[i].startswith("-"):
+    if i >= len(words) or words[i].startswith("-"):
         return None
-    name = {"t": "test", "tst": "test"}.get(tokens[i], tokens[i])
-    return name, i + 1
+    return {"t": "test", "tst": "test"}.get(words[i], words[i]), i + 1
 
 
 def _flag_values(runner: str, tokens: list[str], start: int) -> Iterator[tuple[str, str | None]]:
-    """(flag, value) for each config-naming flag of `runner` in `tokens[start:]`."""
-    flags = _RUNNER_FLAGS[runner]
+    """(canonical flag, value) for each option of `runner` in `tokens[start:]` that names a
+    config, a setup file or a root; value None when it is not there to read."""
+    flags = {**_RUNNER_FLAGS[runner], **_SETUP_FLAGS.get(runner, {}), **_ROOT_FLAGS.get(runner, {})}
+    multi = _MULTI_FLAGS.get(runner, frozenset())
     i = start
     while i < len(tokens):
         name, eq, inline = tokens[i].partition("=")
@@ -440,82 +620,466 @@ def _flag_values(runner: str, tokens: list[str], start: int) -> Iterator[tuple[s
             yield canonical, tokens[i]
             i += 1
             taken += 1
-            if canonical != "--projects":  # only --projects takes several values
+            if canonical not in multi:  # a yargs array option takes every word after it
                 break
         if taken == 0:
-            yield canonical, None  # a flag whose value is not there to read
+            yield canonical, None
 
 
-def _passes_runner_flag(tokens: list[str]) -> bool:
-    """Whether a package-manager command passes a runner's config flag on to the script it
-    runs: npm passes what follows `--`; yarn and pnpm pass the words after the script name."""
-    if "--" in tokens:
-        passed = tokens[tokens.index("--") + 1 :]
+def _passes_flag(words: list[str]) -> bool:
+    """Whether a package-manager or monorepo command passes a runner option on: npm, turbo,
+    lerna and nx pass what follows `--`; yarn, pnpm and bun pass every later word too."""
+    if "--" in words:
+        passed = words[words.index("--") + 1 :]
     else:
-        passed = [] if tokens[0] == "npm" else tokens[1:]
-    return any(token.partition("=")[0] in _ANY_RUNNER_FLAG for token in passed)
+        passed = words[1:] if words[0] in ("yarn", "pnpm", "bun") else []
+    return any(
+        (name := word.partition("=")[0]) in _ANY_FLAG and name not in _PM_ELSEWHERE
+        for word in passed
+    )  # `pnpm -r --filter a build`: `-r` is pnpm's (recursive), not vitest's root
+
+
+def _first_flag(words: list[str]) -> str:
+    """The canonical name of the first runner option in `words`, for a block's key."""
+    return next(
+        (
+            _CANONICAL[n]
+            for w in words
+            if (n := w.partition("=")[0]) in _CANONICAL and n not in _PM_ELSEWHERE
+        ),
+        CONFIG_FLAG_KEY,
+    )  # `pnpm --filter a ...`: pnpm's `--filter`, not jest's
+
+
+def _has_space(word: str) -> bool:
+    return any(c.isspace() for c in word)
+
+
+def _runner_of_word(words: list[str], i: int) -> str | None:
+    """The runner `words[i]` starts: a runner (`jest`, `node_modules/.bin/jest`) or a jest
+    wrapper's `test` (`react-scripts test`)."""
+    if (runner := _runner_name(words[i])) is not None:
+        return runner
+    if words[i] in _JEST_WRAPPERS and words[i + 1 : i + 2] == ["test"]:
+        return "jest"
+    return None
+
+
+def _unplaced_option(words: list[str]) -> bool:
+    """Whether a runner (or jest wrapper) in `words` is followed by one of its options."""
+    for i in range(len(words)):
+        if (runner := _runner_of_word(words, i)) is not None:
+            flags = {**_RUNNER_FLAGS[runner], **_SETUP_FLAGS.get(runner, {})}
+            flags.update(_ROOT_FLAGS.get(runner, {}))
+            if any(w.partition("=")[0] in flags for w in words[i + 1 :]):
+                return True
+    return False
+
+
+def _shell_command(words: list[str]) -> str | None:
+    """The command string a shell runs: the word after `-c`, alone or in a cluster
+    (`bash -lc '...'`, `sh -euc '...'`), past the value of `-o`/`-O`, alone or ending a
+    cluster (`bash -o pipefail -c '...'`, `bash -eo pipefail -c '...'`). None when it runs a
+    file."""
+    i = 1
+    while i < len(words):
+        word = words[i]
+        if word.startswith("--"):  # `--login`, and `--` itself
+            i += 1
+            continue
+        if not word.startswith(("-", "+")):
+            return None
+        after = i + (2 if word[-1] in "oO" else 1)  # `-o pipefail`: the value is not a file
+        if "c" in word[1:]:
+            return next((w for w in words[after:] if w != "--" and not _is_option(w)), None)
+        i = after
+    return None
+
+
+class _Scripts:
+    """Reads the options package.json scripts give jest, vitest and mocha (SPEC §11.2): what
+    names a config (`-c`), a setup file (`--setupFiles`) or a root (`--rootDir`). A command is
+    read past variables and wrappers, a quoted command inside another (`sh -c '...'`,
+    `concurrently "..."`) is read as a script, and a package-manager call passes its options
+    to the runner the called script reaches (`reach`). An option whose runner or directory
+    cannot be told blocks, and so does a runner's option no rule placed."""
+
+    def __init__(self, texts: Mapping[str, str], found: _Found) -> None:
+        self.texts = texts
+        self.found = found
+        self.placed = 0  # options placed or blocked so far: the safety net compares it
+
+    def block(self, key: str, why: str) -> None:
+        self.placed += 1
+        self.found.script_blocks.append((key, why))
+
+    def read(self, script: str, depth: int = 0) -> None:
+        if not _ALL_FLAGS.search(script):
+            return
+        if depth > MAX_SCRIPT_DEPTH:
+            self.block(_first_flag(script.split()), f"commands nested past {MAX_SCRIPT_DEPTH}")
+            return
+        commands = _commands(script)
+        if commands is None:
+            self.block(_first_flag(script.split()), "a script whose shell syntax does not close")
+            return
+        moved = False
+        for tokens in commands:
+            words = _effective(tokens) or tokens
+            if words[0] in _DIRECTORY_CHANGES:
+                moved = True
+                continue
+            if not _ALL_FLAGS.search(" ".join(words)):
+                continue
+            if moved and self.runs_a_runner(words, depth):
+                self.block(_first_flag(words), "a runner started after `cd`, elsewhere")
+                continue
+            before = self.placed
+            self.command(tokens, depth)
+            if self.placed == before and _unplaced_option(words):
+                # a runner's option that no rule above placed: where it lands is unknown
+                self.block(_first_flag(words), "a runner option the scan could not place")
+
+    def runs_a_runner(self, words: list[str], depth: int) -> bool:
+        reached = self.reach(words, depth + 1, set())
+        return (
+            reached is None
+            or bool(reached & _RUNNER_FLAGS.keys())
+            or _MOVES in reached
+            or words[0] in _PACKAGE_MANAGERS
+        )
+
+    def arguments(self, words: list[str], depth: int) -> None:
+        """Quoted commands among `words` (`concurrently "jest -c x"`), and concurrently's
+        `npm:x args`, read as scripts."""
+        for word in words:
+            if (script := _SCRIPT_SHORTHAND.fullmatch(word)) is not None:
+                self.read(f"{script[1]} run {script[2]}", depth + 1)
+            elif _has_space(word):
+                self.read(word, depth + 1)
+
+    def command(self, tokens: list[str], depth: int) -> None:
+        words, moves = _unwrap(tokens)
+        words = words or tokens  # only `NAME=value` words: nothing runs
+        head = words[0]
+        if moves:  # `npx -w a jest -c x`: the runner resolves its options in `a`
+            if _ALL_FLAGS.search(" ".join(words)) and self.runs_a_runner(words, depth):
+                self.block(_first_flag(words), "a runner started in another directory")
+        elif _has_space(head):  # `npx -y concurrently "a" "b"`: the commands are the words
+            self.arguments(words, depth)
+        elif (runner := _runner_of_word(words, 0)) is not None:
+            self.direct(runner, words, 2 if head in _JEST_WRAPPERS else 1)
+        elif head in _SHELLS:
+            if (string := _shell_command(words)) is not None:
+                self.read(string, depth + 1)
+        elif head in _PACKAGE_MANAGERS:
+            self.package_manager(words, depth)
+        elif head in _MONOREPO_TOOLS:
+            if "--" in words and _passes_flag(words):
+                after = words[words.index("--") + 1 :]
+                self.block(_first_flag(after), f"options {head} passes to every package")
+        else:
+            self.program(words, depth)
+
+    def program(self, words: list[str], depth: int) -> None:
+        """Another program: its quoted arguments may be commands, what follows `--` the
+        command it runs (`doppler run -- jest`), and a runner among its arguments
+        (`my-wrapper jest -c x`) gets options whose owner cannot be told."""
+        before = words[: words.index("--")] if "--" in words else words
+        self.arguments(before[1:], depth)
+        at = next((i for i in range(1, len(before)) if _runner_of_word(before, i)), None)
+        if at is not None and any(w.partition("=")[0] in _ANY_FLAG for w in before[at + 1 :]):
+            self.block(_first_flag(before[at + 1 :]), f"a runner as an argument of {words[0]}")
+        if "--" in words:
+            after = words[words.index("--") + 1 :]
+            if after and (_known_command(after[0]) or _has_space(after[0])):
+                self.command(after, depth + 1)
+            else:
+                self.arguments(after, depth)
+
+    def direct(self, runner: str, words: list[str], start: int) -> None:
+        for flag, value in _flag_values(runner, words, start):
+            self.placed += 1
+            if flag in _ROOT_FLAG_KEYS:
+                if value is not None and posixpath.normpath(value) == ".":
+                    continue  # the package itself: nothing moves
+                self.block(flag, f"{flag} needs the runner to apply it")
+            elif flag in _SETUP_FLAG_KEYS:
+                self.found.script_values.append((runner, flag, value))
+            elif flag == "--preset" and value is not None and not value.startswith((".", "/")):
+                continue  # a package (`ts-jest`)
+            else:
+                self.found.config_args.append((runner, flag, value))
+
+    def package_manager(self, words: list[str], depth: int) -> None:
+        if words[0] == "bun":
+            words = [w for w in words if w != "--bun"]
+        own = words[: words.index("--")] if "--" in words else words
+        if any(word.partition("=")[0] in _PM_ELSEWHERE for word in own[1:]):
+            # another package: options can be placed only when nothing there is a runner
+            binary = next((i for i, w in enumerate(own) if w in _PM_BINARIES), None)
+            ran = words[binary + 1 :] if binary is not None else None
+            if _passes_flag(words) and (ran is None or self.runs_a_runner(ran, depth)):
+                self.block(_first_flag(words[1:]), "options passed to another package")
+            return
+        called = _called_script(words)
+        if called is None:
+            if _passes_flag(words):
+                self.block(_first_flag(words[1:]), "options passed to a script it cannot tell")
+            return
+        name, after = called
+        if words[0] == "bun" and words[1] == "test":
+            return  # bun's own test runner
+        if name in _PM_BINARIES:  # `pnpm exec jest`, `yarn dlx jest`, `npm exec -- jest`
+            rest = _binary_command(words[after:])
+            if rest:
+                self.command(rest, depth + 1)
+            return
+        if name not in self.texts:
+            if ":" in name and _passes_flag(words):  # yarn runs `a:b` in any workspace
+                self.block(_first_flag(words[after:]), f"options passed to {name!r} elsewhere")
+            else:  # `yarn jest`, `yarn cross-env ...`: a package's binary
+                self.command(words[after - 1 :], depth + 1)
+            return
+        reached = self.runners_of(name, depth + 1, set())
+        key = _first_flag(words[after:])
+        if reached is None:
+            self.block(key, f"options passed to {name!r}, which cannot be followed")
+            return
+        runners = reached & _RUNNER_FLAGS.keys()
+        if _MOVES in reached:
+            self.block(key, f"options passed to {name!r}, which runs a runner elsewhere")
+        elif len(runners) == 1:
+            self.direct(next(iter(runners)), words, after)
+        elif runners or (_OTHER not in reached and _TEST_SCRIPT.search(name)):
+            # several runners, or a test script run by a wrapper; the command passes an
+            # option (`read` reaches here only then)
+            self.block(key, f"options passed to {name!r}, whose runner is unknown")
+
+    def runners_of(self, name: str, depth: int, visiting: set[str]) -> set[str] | None:
+        """What script `name` reaches (`reach_script`), each script once."""
+        if depth > MAX_SCRIPT_DEPTH:
+            return None
+        if name in visiting:
+            return set()
+        visiting.add(name)
+        return self.reach_script(self.texts.get(name, ""), depth, visiting)
+
+    def reach_script(self, script: str, depth: int, visiting: set[str]) -> set[str] | None:
+        """What a script's commands reach: runner names, `_OTHER` for another test tool,
+        `_MOVES` for a runner or a package manager started in another directory or package;
+        None past the depth cap or when its shell syntax does not close."""
+        commands = _commands(script)
+        if commands is None or depth > MAX_SCRIPT_DEPTH:
+            return None
+        out: set[str] = set()
+        moved = False
+        for tokens in commands:
+            words = _effective(tokens) or tokens
+            if words[0] in _DIRECTORY_CHANGES:
+                moved = True
+                continue
+            reached = self.reach(tokens, depth, visiting)
+            if reached is None:
+                return None
+            if moved and (reached & _RUNNER_FLAGS.keys() or words[0] in _PACKAGE_MANAGERS):
+                out.add(_MOVES)
+            out |= reached
+        return out
+
+    def reach(self, tokens: list[str], depth: int, visiting: set[str]) -> set[str] | None:
+        """What one command reaches, read the way `command` reads it."""
+        words, moves = _unwrap(tokens)
+        words = words or tokens
+        head = words[0]
+        found: set[str] = set()
+        parts: list[set[str] | None] = []
+        if _has_space(head):
+            parts = [self.reach_script(w, depth + 1, visiting) for w in words if _has_space(w)]
+        elif (runner := _runner_of_word(words, 0)) is not None:
+            found.add(runner)
+        elif head in _OTHER_RUNNERS:
+            found.add(_OTHER)
+        elif head in _SHELLS:
+            string = _shell_command(words)
+            parts = [self.reach_script(string, depth + 1, visiting)] if string else []
+        elif head in _MONOREPO_TOOLS:
+            found.add(_MOVES)
+        elif head in _PACKAGE_MANAGERS:
+            parts = [self.reach_package_manager(words, depth, visiting)]
+        else:
+            for i in range(1, len(words)):
+                if (runner := _runner_of_word(words, i)) is not None:
+                    found.add(runner)
+                elif (script := _SCRIPT_SHORTHAND.fullmatch(words[i])) is not None:
+                    shorthand = f"{script[1]} run {script[2]}"
+                    parts.append(self.reach_script(shorthand, depth + 1, visiting))
+                elif _has_space(words[i]):
+                    parts.append(self.reach_script(words[i], depth + 1, visiting))
+            if "--" in words and (after := words[words.index("--") + 1 :]):
+                parts.append(self.reach(after, depth, visiting))  # shorter each time
+        for part in parts:
+            if part is None:
+                return None
+            found |= part
+        if moves and (found & _RUNNER_FLAGS.keys() or head in _PACKAGE_MANAGERS):
+            found.add(_MOVES)  # `npx -w a jest`, `env -C a npm test`
+        return found
+
+    def reach_package_manager(
+        self, words: list[str], depth: int, visiting: set[str]
+    ) -> set[str] | None:
+        if words[0] == "bun":
+            if words[1:2] == ["test"]:
+                return {_OTHER}
+            words = [w for w in words if w != "--bun"]
+        own = words[: words.index("--")] if "--" in words else words
+        if any(w.partition("=")[0] in _PM_ELSEWHERE for w in own[1:]):
+            return {_MOVES}
+        called = _called_script(words)
+        if called is None:
+            return set()
+        name, after = called
+        if name in _PM_BINARIES:
+            rest = _binary_command(words[after:])
+            return self.reach(rest, depth, visiting) if rest else set()  # shorter
+        if name in self.texts:
+            return self.runners_of(name, depth + 1, visiting)
+        return self.reach(words[after - 1 :], depth, visiting)  # shorter each time
+
+
+def _binary_command(words: list[str]) -> list[str]:
+    """The command `pnpm exec`, `yarn dlx` or `npm exec --` runs: past its options and
+    `--`."""
+    rest = [w for w in words if w != "--"]
+    while rest and _is_option(rest[0]):
+        rest = rest[1:]
+    return rest
+
+
+def _closing_quote(line: str, start: int) -> int | None:
+    """Where the quote at `start` closes (a backslash escapes in double quotes only)."""
+    quote, i = line[start], start + 1
+    while i < len(line):
+        if quote == '"' and line[i] == "\\":
+            i += 2
+            continue
+        if line[i] == quote:
+            return i
+        i += 1
+    return None
+
+
+def _closing_paren(line: str, start: int) -> int | None:
+    """Where the `(` at `start` closes, across nested parentheses and quotes."""
+    depth, i = 0, start
+    while i < len(line):
+        char = line[i]
+        if char in "'\"":
+            close = _closing_quote(line, i)
+            if close is None:
+                return None
+            i = close
+        elif char == "\\":
+            i += 1
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _line_commands(line: str) -> list[list[str]] | None:
+    """One line's commands as shell words, the way the shell splits them: quotes and a
+    backslash keep separators in a word; `$(...)` and backticks are one word (`$SUBST`, a
+    value that needs the shell); `&&`, `||`, `;`, `|`, `&` and parentheses outside them end a
+    command; a redirection is dropped with its target (and a file-descriptor number before
+    it); a `#` that starts a word starts a comment. None when a quote or a substitution does
+    not close."""
+    commands: list[list[str]] = []
+    current: list[str] = []
+    word: list[str] | None = None  # None between words
+    target = False  # the next word is a redirection's target
+
+    def finish() -> None:
+        nonlocal word, target
+        if word is not None:
+            if target:
+                target = False
+            else:
+                current.append("".join(word))
+        word = None
+
+    i = 0
+    while i < len(line):
+        char = line[i]
+        if char in "'\"":
+            close = _closing_quote(line, i)
+            if close is None:
+                return None
+            text = line[i + 1 : close]
+            if char == '"':
+                text = re.sub(r"\\(.)", r"\1", text)
+            word = [*(word or []), text]
+            i = close + 1
+        elif char == "\\":
+            word = [*(word or []), line[i + 1 : i + 2]]
+            i += 2
+        elif line.startswith("$(", i) or char == "`":
+            end = _closing_paren(line, i + 1) if char == "$" else line.find("`", i + 1)
+            if end is None or end < 0:
+                return None
+            word = [*(word or []), "$SUBST"]
+            i = end + 1
+        elif char.isspace():
+            finish()
+            i += 1
+        elif char == "#" and word is None:
+            break
+        elif char in "<>" or line.startswith("&>", i):
+            if word is not None and "".join(word).isdigit():
+                word = None  # `2>&1`: the descriptor, not an argument
+            finish()
+            while i < len(line) and line[i] in "<>&-":
+                i += 1
+            target = True
+        elif char in "&|;()":
+            finish()
+            commands.append(current)
+            current = []
+            i += 1
+        else:
+            word = [*(word or []), char]
+            i += 1
+    finish()
+    commands.append(current)
+    return commands
 
 
 def _commands(script: str) -> list[list[str]] | None:
-    """The commands of a script as shell words: split at `&&`, `||`, `;`, `|`, `&`,
-    parentheses, redirections and newlines outside quotes. None when its quotes do not
-    balance."""
+    """A script's commands as shell words (`_line_commands`, line by line); None when its
+    shell syntax does not close."""
     commands: list[list[str]] = []
+    script = re.sub(r"\\\r?\n", "", script)  # a backslash ending a line joins the next
     for line in script.splitlines():
-        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        current: list[str] = []
-        try:
-            for word in lexer:
-                if word and all(c in lexer.punctuation_chars for c in word):
-                    commands.append(current)
-                    current = []
-                else:
-                    current.append(word)
-        except ValueError:  # unbalanced quotes
+        parsed = _line_commands(line)
+        if parsed is None:
             return None
-        commands.append(current)
-    return [c for c in commands if c]
+        commands.extend(c for c in parsed if c)
+    return commands
 
 
 def _script_config_args(scripts: Any, found: _Found) -> None:
-    """Config files named by `-c` / `--config` / `--projects` / `--workspace` in package.json
-    scripts, per command (`a && b` are two commands). A package-manager call to another script
-    (`npm test -- -c x`) passes its flags to that script's runner; when that is not one runner,
-    the flag cannot be placed and blocks."""
+    """What every package.json script gives a runner (`_Scripts`)."""
     if not isinstance(scripts, dict):
         return
     texts = {k: v for k, v in scripts.items() if isinstance(k, str) and isinstance(v, str)}
+    reader = _Scripts(texts, found)
     for script in texts.values():
-        if not _ALL_FLAGS.search(script):
-            continue
-        commands = _commands(script)
-        if commands is None:  # unbalanced quotes: the flag's command cannot be told
-            found.config_args.append(("", CONFIG_FLAG_KEY, None))
-            continue
-        for tokens in commands:
-            if not any(word.partition("=")[0] in _ANY_RUNNER_FLAG for word in tokens):
-                continue
-            if (direct := _runner_at(tokens)) is not None:
-                runner, at = direct
-                found.config_args.extend(
-                    (runner, f, v) for f, v in _flag_values(runner, tokens, at + 1)
-                )
-            elif tokens[0] not in _PACKAGE_MANAGERS:
-                continue
-            elif (called := _called_script(tokens)) is None:
-                if _passes_runner_flag(tokens):  # to a script this scan cannot place
-                    found.config_args.append(("", CONFIG_FLAG_KEY, None))
-            else:
-                name, after = called
-                runners = set(_SCRIPT_RUNNER.findall(texts.get(name, "")))
-                if len(runners) == 1:
-                    runner = runners.pop()
-                    found.config_args.extend(
-                        (runner, f, v) for f, v in _flag_values(runner, tokens, after)
-                    )
-                elif runners:
-                    found.config_args.append(("", CONFIG_FLAG_KEY, None))
+        reader.read(script)
 
 
 # ---------------------------------------------------------------- JS/TS configs (tree-sitter)
@@ -566,6 +1130,10 @@ def _span(node: Node) -> tuple[int, int]:
 _MUTATORS: Final = frozenset(
     {"push", "unshift", "splice", "pop", "shift", "sort", "reverse", "fill", "copyWithin"}
 )
+#: Calls that change their first argument in place.
+_OBJECT_MUTATORS: Final = frozenset(
+    {"Object.assign", "Object.defineProperty", "Object.defineProperties", "Object.setPrototypeOf"}
+)
 
 
 def _root_name(node: Node | None) -> str | None:
@@ -614,6 +1182,14 @@ class _Evaluator:
                 target = _root_name(fn.child_by_field_name("object")) if fn is not None else None
                 if prop is not None and _text(prop) in _MUTATORS and target is not None:
                     changed.add(target)
+                elif fn is not None and _text(fn) in _OBJECT_MUTATORS:
+                    args = node.child_by_field_name("arguments")
+                    first = next(
+                        (a for a in (args.named_children if args else []) if a.type != "comment"),
+                        None,
+                    )
+                    if (target := _root_name(first)) is not None:
+                        changed.add(target)
         #: Only a name declared once, with `const`, and never assigned to or changed in place
         #: (a shadowed name, a `let`, a `push`) is read: anything else needs the config to run.
         self.constants: dict[str, Node] = {
@@ -878,6 +1454,149 @@ def _workspace_array(node: Node) -> Node | None:
     return value
 
 
+#: Imports that make a config vite's or vitest's, whatever its file name.
+_VITE_MODULES: Final = frozenset({"vite", "vitest", "vitest/config"})
+_FUNCTIONS: Final = frozenset(
+    {"arrow_function", "function_expression", "function", "function_declaration"}
+)
+_NESTED_SCOPES: Final = _FUNCTIONS | {"method_definition", "class_body"}
+
+
+def _default_export(node: Node) -> Node | None:
+    """The value of `export default x`, `export { x as default }` or `module.exports = x` at
+    `node`, else None. A re-export (`export { default } from './base'`) gives the export
+    statement itself: a value built elsewhere. (`export * from` never carries a default.)"""
+    if node.type == "export_statement":
+        if any(c.type == "default" for c in node.children):
+            return node.child_by_field_name("value") or next(
+                (c for c in node.named_children if c.type not in ("comment", "decorator")), None
+            )
+        return None
+    if node.type == "export_specifier":
+        name, alias = node.child_by_field_name("name"), node.child_by_field_name("alias")
+        if _text(alias or name or node) != "default":
+            return None
+        statement = node.parent.parent if node.parent is not None else None
+        if statement is not None and statement.child_by_field_name("source") is not None:
+            return statement
+        return name
+    if node.type == "assignment_expression" and _text(node.child_by_field_name("left") or node) in (
+        "module.exports",
+        "exports.default",
+        "module.exports.default",
+    ):
+        return node.child_by_field_name("right")
+    return None
+
+
+def _returns(body: Node) -> list[Node | None]:
+    """What a function body returns, not counting functions declared inside it."""
+    out: list[Node | None] = []
+    stack = list(body.named_children)
+    while stack:
+        node = stack.pop()
+        if node.type == "return_statement":
+            out.append(next((c for c in node.named_children if c.type != "comment"), None))
+        elif node.type not in _NESTED_SCOPES:
+            stack.extend(node.named_children)
+    return out
+
+
+def _built_elsewhere(
+    node: Node | None, evaluator: _Evaluator, depth: int = 0, escaped: frozenset[str] = frozenset()
+) -> bool:
+    """Whether a vite config's exported value may hold a `test` section the scan does not
+    see: anything but an object literal without spreads, through `defineConfig`, a same-file
+    constant, or a function returning such objects."""
+    node = _unwrapped(node)
+    if node is None or depth > MAX_DEPTH:
+        return True
+    kind = node.type
+    if kind == "object":
+        return any(c.type == "spread_element" for c in node.named_children)
+    if kind == "ternary_expression":  # either branch may be taken
+        branches = [node.child_by_field_name(n) for n in ("consequence", "alternative")]
+        return any(_built_elsewhere(b, evaluator, depth + 1, escaped) for b in branches)
+    if kind in ("identifier", "shorthand_property_identifier"):
+        if _text(node) in escaped:  # passed to a call that may change it (`merge(c, x)`)
+            return True
+        constant = evaluator.constants.get(_text(node))
+        return constant is None or _built_elsewhere(constant, evaluator, depth + 1, escaped)
+    if kind == "call_expression":
+        fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+        params = [a for a in args.named_children if a.type != "comment"] if args else []
+        name = _text(fn).rsplit(".", 1)[-1] if fn is not None else ""
+        if name != "defineConfig" or len(params) != 1:  # `defineConfig`, `vite.defineConfig`
+            return True  # `mergeConfig(base, ...)`, `require('./shared')`
+        return _built_elsewhere(params[0], evaluator, depth + 1, escaped)
+    if kind in _FUNCTIONS:
+        body = node.child_by_field_name("body")
+        if body is None or body.type != "statement_block":  # `() => ({ ... })`
+            return _built_elsewhere(body, evaluator, depth + 1, escaped)
+        returned = _returns(body)
+        return not returned or any(
+            _built_elsewhere(r, evaluator, depth + 1, escaped) for r in returned
+        )
+    return True
+
+
+def _test_built_elsewhere(
+    node: Node, evaluator: _Evaluator, escaped: frozenset[str] = frozenset()
+) -> bool:
+    """Whether `node` is a vite config's `test` key (`test: x` or `{ test }`) whose value is
+    not written out in this file. A vite config is app code and its imports are not followed,
+    so its test section must be; a regex or a string under `test` is a plugin's option, not
+    vitest's section."""
+    if node.type == "pair" and _key_name(node.child_by_field_name("key")) == "test":
+        value = _unwrapped(node.child_by_field_name("value"))
+    elif node.type == "shorthand_property_identifier" and _text(node) == "test":
+        value = node
+    else:
+        return False
+    return value is None or (
+        value.type in _BUILT_ELSEWHERE | {"object", "shorthand_property_identifier"}
+        and _built_elsewhere(value, evaluator, escaped=escaped)
+    )
+
+
+def _escaped_names(root: Node) -> frozenset[str]:
+    """Names a file passes to a call other than `defineConfig`, which may change them in
+    place (`merge(config, shared)`, `apply(config)`)."""
+    names: set[str] = set()
+    for node in _walk(root):
+        if node.type != "call_expression":
+            continue
+        fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+        if fn is None or args is None or _text(fn).rsplit(".", 1)[-1] == "defineConfig":
+            continue
+        names.update(_text(a) for a in args.named_children if a.type == "identifier")
+    return frozenset(names)
+
+
+def _in_plugins(node: Node) -> bool:
+    """Whether `node` is inside a vite config's `plugins` list (`tsconfigPaths({ projects })`),
+    whose options are the plugins' own."""
+    current = node.parent
+    while current is not None:
+        if current.type == "pair" and _key_name(current.child_by_field_name("key")) == "plugins":
+            return True
+        current = current.parent
+    return False
+
+
+def _in_test(node: Node) -> bool:
+    """Whether `node` is inside a vitest `test` section: under a `test:` key, or in a
+    `x.test.projects` member chain."""
+    current: Node | None = node
+    while current is not None:
+        if current.type == "pair" and _key_name(current.child_by_field_name("key")) == "test":
+            return True
+        if current.type == "member_expression" and "test" in _text(current).split("."):
+            return True
+        current = current.parent
+    return False
+
+
 def _from_code(
     source: str,
     path: str,
@@ -892,21 +1611,39 @@ def _from_code(
     evaluator = _Evaluator(root)
     read: set[tuple[int, int]] = set()  # the setup-option names that were read
     workspace = workspace or _WORKSPACE_NAMES.match(posixpath.basename(path)) is not None
+    #: In a vite/vitest config, `projects` / `workspace` / `extends` are a plugin's options
+    #: inside the `plugins` list (vite-tsconfig-paths' `projects` names tsconfig files), unless
+    #: inside `test` or a workspace file; anywhere else they are vitest's.
+    vitest_family = (
+        vite
+        or _VITEST_NAMES.match(posixpath.basename(path)) is not None
+        or any(
+            _imported(n) in _VITE_MODULES
+            for n in _walk(root)
+            if n.type in ("import_statement", "call_expression")
+        )
+    )
+
+    def is_project_key(key: str | None, node: Node) -> bool:
+        return key in PROJECT_KEYS and (
+            not vitest_family or workspace or _in_test(node) or not _in_plugins(node)
+        )
+
+    escaped = _escaped_names(root) if vite else frozenset()
+    exports = 0
     for node in _walk(root):
         if workspace and (array := _workspace_array(node)) is not None:
             found.add_project("projects", _code_projects(evaluator, array))
-        if vite and node.type == "pair" and _key_name(node.child_by_field_name("key")) == "test":
-            value = _unwrapped(node.child_by_field_name("value"))
-            if value is None or (
-                value.type in _BUILT_ELSEWHERE
-                or (
-                    value.type == "object"
-                    and any(c.type == "spread_element" for c in value.named_children)
-                )
-            ):  # a vite config is app code and its imports are not followed: the test section
-                # must be written out in place (a regex or a string under `test` is a plugin
-                # option, not vitest's section)
-                found.mentions.append("test")
+        exported = _default_export(node) if vite else None
+        if exported is not None:
+            exports += 1
+            if _built_elsewhere(exported, evaluator, escaped=escaped):
+                found.mentions.append("test")  # its test section may be in what it is built from
+        if vite and _test_built_elsewhere(node, evaluator, escaped):
+            found.mentions.append("test")
+    if vite and not exports:  # vite loads the default export: one the scan cannot find
+        found.mentions.append("test")
+    for node in _walk(root):
         key: str | None = None
         key_node: Node | None = None
         values: list[Node] = []
@@ -941,7 +1678,7 @@ def _from_code(
                 prop = fn.child_by_field_name("property") if fn is not None else None
                 if fn is not None and prop is not None and _text(prop) in ("push", "unshift"):
                     target = fn.child_by_field_name("object")
-                    key = _member_key(target, SETUP_KEYS)
+                    key = _member_key(target, SETUP_KEYS | PROJECT_KEYS)
                     key_node = target
                     args = node.child_by_field_name("arguments")
                     values = [a for a in args.named_children if a.type != "comment"] if args else []
@@ -959,13 +1696,18 @@ def _from_code(
         elif key == PRESET_KEY:
             for value_node in values:
                 found.add_follow(key, evaluator.values(value_node))
-        elif key in PROJECT_KEYS:
+        elif is_project_key(key, key_node):
+            read.add(_span(key_node))
+            if (inner := _member_name(key_node)) is not None:
+                read.add(_span(inner))
             for value_node in values:
                 found.add_project(key, _code_projects(evaluator, value_node))
     for node in _walk(root):
         if node.type in ("property_identifier", "shorthand_property_identifier", "string"):
             name = _string(node) if node.type == "string" else _text(node)
-            if name in SETUP_KEYS and _span(node) not in read:
+            if name is None or _span(node) in read:
+                continue
+            if name in SETUP_KEYS or (name in _UNREAD_PROJECT_KEYS and is_project_key(name, node)):
                 found.mentions.append(name)
 
 
@@ -1371,11 +2113,32 @@ def setup_files(tree: TreeReader) -> SetupScan:
             named.append(
                 (script_runner or None, flag, _resolve_project(config, flag, flag_value, [], paths))
             )
+        for flag, why in found.script_blocks:
+            warnings.append(
+                _warning(
+                    ScanIssue.UNREAD_VALUE,
+                    config,
+                    f"{config}: a script gives a runner {flag} where the scan cannot place it "
+                    f"({why}); what it names is not classified",
+                    flag,
+                )
+            )
+        for _, flag, raw in found.script_values:  # resolved from the package's directory
+            dynamic = raw is None or not raw or bool(set(raw) & set("$`%"))
+            setup_value: _Value = _Unread((raw or flag)[:60]) if dynamic else _Name(raw or "")
+            result = _resolve(config, flag, setup_value, [], paths)
+            files.update(result.files)
+            if result.warning is not None:
+                warnings.append(result.warning)
         for named_runner, key, result in named:
             if result.warning is not None:
                 warnings.append(result.warning)
             for target in result.files:
+                if _NEVER_FOLLOWED.match(posixpath.basename(target)) is not None:
+                    continue  # a tsconfig named by a plugin's `projects`: the compiler's
                 named_targets.add(target)
+                if key == "--preset":  # its `<rootDir>` names are the package's
+                    module_targets.add(target)
                 if key in WORKSPACE_KEYS:
                     workspace_files.add(target)
                 if _NOT_A_CONFIG.match(posixpath.basename(target)) is None:
