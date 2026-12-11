@@ -45,6 +45,16 @@ neither is a repo file.
   chains of scripts; command-line setup options (`--setupFiles`) name setup files. A runner
   option whose destination cannot be told (`cd`, another package, turbo, several runners,
   `--rootDir`) blocks. A vite config whose export is built elsewhere blocks.
+- **mocha, environment docblocks, coverage reporters** (P2-15e, `_scan_mocha`,
+  `_docblock_environments`): mocha's configs (`.mocharc.*`, a package's `mocha` key, files a
+  script names, JSON `extends`) and its command line (also through a package manager's
+  arguments) name setup files (`require`, `file`, `ui`/`reporter` paths, `node-option` and
+  node's own loaders) and test files (`spec`), resolved from every directory mocha may run in;
+  jest's `@jest-environment` docblock (parsed as jest-docblock parses it) names a setup file
+  from the project root; vitest's environment name, in a test file or a config's
+  `test.environment`, names `<root>/<name>` when there is one; jest's `coverageReporters` name
+  setup files, never missing (istanbul-reports loads a package, an absolute path or a path
+  climbing out of its `lib` directory, and fails quietly otherwise).
 
 When jest's own resolved config is available (`policy/runner_config.py`, `jest --showConfig`
 run at baseline), `build_classifier(resolved=...)` adds the files it names, and a blocking
@@ -68,9 +78,10 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from fnmatch import translate
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import tree_sitter_language_pack as tslp
+import yaml
 from tree_sitter import Node
 
 from mpilot.models.artifacts import check_rel_path
@@ -116,7 +127,11 @@ def _with_kebab_case(table: Mapping[str, Mapping[str, str]]) -> dict[str, dict[s
     return {
         runner: {
             **flags,
-            **{re.sub(r"(?<=[a-z])([A-Z])", r"-\1", f).lower(): c for f, c in flags.items()},
+            **{
+                re.sub(r"(?<=[a-z])([A-Z])", r"-\1", f).lower(): c
+                for f, c in flags.items()
+                if re.search(r"[a-z][A-Z]", f)  # camelCase only: `-R` is not `-r`
+            },
         }
         for runner, flags in table.items()
     }
@@ -130,7 +145,7 @@ _RUNNER_FLAGS: Final[Mapping[str, Mapping[str, str]]] = {
         "--preset": "--preset",
     },
     "vitest": {"-c": "--config", "--config": "--config", "--workspace": "--workspace"},
-    "mocha": {"--config": "--config"},
+    "mocha": {"--config": "--config", "--package": "--package"},
 }
 #: Command-line options that name setup files, per runner, by their config option's name.
 _SETUP_FLAGS: Final[Mapping[str, Mapping[str, str]]] = _with_kebab_case(
@@ -161,6 +176,22 @@ _SETUP_FLAGS: Final[Mapping[str, Mapping[str, str]]] = _with_kebab_case(
             "--setupFiles": "--setupFiles",
             "--globalSetup": "--globalSetup",
             "--environment": "--environment",
+        },
+        # mocha's `-u` (`--ui`) is left out: far more scripts pass jest's `-u` (update snapshots)
+        "mocha": {
+            "--require": "--require",
+            "-r": "--require",
+            "--file": "--file",
+            "--spec": "--spec",
+            "--ui": "--ui",
+            "--reporter": "--reporter",
+            "-R": "--reporter",
+            "--node-option": "--node-option",
+            "-n": "--node-option",
+            # node's own loaders, which mocha passes on to node (`mocha --import=./x`)
+            "--import": "--import",
+            "--loader": "--loader",
+            "--experimental-loader": "--experimental-loader",
         },
     }
 )
@@ -199,7 +230,9 @@ _CANONICAL: Final[Mapping[str, str]] = {
 _ALL_FLAGS: Final = re.compile(
     r"(?:^|\s|['\"])(?:" + "|".join(sorted(map(re.escape, _ANY_FLAG))) + r")(?:=|\s|$|['\"])"
 )
-_SCRIPT_RUNNER: Final = re.compile(r"\b(jest|vitest|mocha)\b")
+#: mocha (or its `_mocha` binary), which reads spec arguments without options.
+_MOCHA_WORD: Final = re.compile(r"\b_?mocha\b")
+_PM_WORD: Final = re.compile(r"\b(?:npm|pnpm|yarn|bun)\b")
 _TEST_SCRIPT: Final = re.compile(r"test|spec|e2e", re.IGNORECASE)
 _PACKAGE_MANAGERS: Final = frozenset({"npm", "pnpm", "yarn", "bun"})
 #: Programs that run jest with the options given after `test` (`react-scripts test -c x`).
@@ -248,6 +281,84 @@ _GLOB_CHARS: Final = re.compile(r"[*?\[{]")
 #: Glob forms `_glob_regex` does not expand: extglobs, ranges, and braces holding a path, a
 #: glob or another brace. They block rather than under-match.
 _UNSUPPORTED_GLOB: Final = re.compile(r"[@!+*?]\(|\{[^}]*(?:[/*?\[{]|\.\.)[^}]*\}")
+#: mocha's configs, which it finds by walking up from the directory it runs in.
+MOCHA_NAMES: Final = (
+    ".mocharc.cjs",
+    ".mocharc.js",
+    ".mocharc.yaml",
+    ".mocharc.yml",
+    ".mocharc.jsonc",
+    ".mocharc.json",
+)
+#: mocha config options that load code, by name and alias, to their canonical names
+#: (`_` and `spec` both name spec files; `extends` is yargs').
+_MOCHA_KEYS: Final[Mapping[str, str]] = {
+    "require": "require",
+    "r": "require",
+    "file": "file",
+    "spec": "spec",
+    "_": "spec",
+    "ui": "ui",
+    "u": "ui",
+    "reporter": "reporter",
+    "R": "reporter",
+    "node-option": "node-option",
+    "n": "node-option",
+    "extends": "extends",
+    # node's own options, which mocha passes on to node from a config as from the command line
+    "import": "import",
+    "loader": "loader",
+    "experimental-loader": "experimental-loader",
+}
+#: mocha options whose values are always files, never packages (`file: hooks.js` is a path).
+_MOCHA_FILE_KEYS: Final = frozenset({"file", "--file"})
+#: mocha's list options, which it splits on commas (`--require a,b`); never `spec`.
+_MOCHA_LISTS: Final = frozenset({"require", "file", "node-option"})
+#: Node options (`node-option: [require=./x]`) that load a module.
+_NODE_LOADERS: Final = frozenset({"require", "r", "import", "loader", "experimental-loader"})
+#: yargs follows `extends` as a JSON file only when it looks like one; else it requires a
+#: package, and ignores a name that does not load.
+_EXTENDS_PATH: Final = re.compile(r"\.json|\..*rc$")
+#: mocha's command-line options that take a value: what follows them is not a spec.
+_MOCHA_VALUE_FLAGS: Final = frozenset(
+    {"--config", "--fgrep", "-f", "--grep", "-g", "--package", "--reporter", "-R", "--ui"}
+    | {"-u", "--slow", "-s", "--timeout", "-t", "--timeouts", "--extension", "--file"}
+    | {"--global", "--globals", "--ignore", "--exclude", "--node-option", "-n", "--require"}
+    | {"-r", "--reporter-option", "--reporter-options", "-O", "--spec", "--watch-files"}
+    | {"--watch-ignore", "--retries", "--jobs", "-j", "--import", "--loader"}
+    | {"--experimental-loader"}
+)
+#: jest options naming coverage reporters. istanbul-reports first requires `<its lib
+#: directory>/<name>`, then the name itself: a package, an absolute path, or a relative path
+#: that climbs out of `node_modules/istanbul-reports/lib`. Any other name fails to load without
+#: failing the run, so it never blocks.
+REPORTER_KEYS: Final = frozenset({"coverageReporters"})
+_REPORTERS_LIB: Final = "node_modules/istanbul-reports/lib"
+#: jest-docblock's parser: the block comment that opens a file (after whitespace, which in
+#: JavaScript includes a byte-order mark), its line starts, a pragma whose value is on the next
+#: line, each `@name value`, and a `//` comment after a value.
+_JS_SPACE: Final = "\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_DOCBLOCK: Final = re.compile(
+    rf"\A[{_JS_SPACE}]*(/\*\*?(?:[^\n\r\u2028\u2029]|\r?\n)*?\*/)"  # JavaScript's `\s`, `.`
+)
+_DOCBLOCK_START: Final = re.compile(r"\A/\*\*?")
+_DOCBLOCK_END: Final = re.compile(r"\*/\Z")
+_DOCBLOCK_LINE: Final = re.compile(r"(\r?\n|\A) *\* ?")
+_DOCBLOCK_MULTILINE: Final = re.compile(
+    r"(?:\A|\r?\n) *(@[^\r\n]*?) *\r?\n *(?![^@\r\n]*//[\s\S]*)"
+    rf"([^@\r\n{_JS_SPACE}][^@\r\n]+?) *\r?\n"
+)
+_DOCBLOCK_PRAGMA: Final = re.compile(rf"(?:\A|\r?\n) *@([^{_JS_SPACE}]+) *([^\r\n]*)")
+_DOCBLOCK_COMMENT: Final = re.compile(rf"(\A|[{_JS_SPACE}]+)//[^\r\n]*")
+#: vitest reads an environment name anywhere in a test file (its first match only).
+_VITEST_ENVIRONMENT: Final = re.compile(r"@(?:vitest|jest)-environment\s+([\w-]+)\b", re.ASCII)
+#: vitest's own environments; another name is the package `vitest-environment-<name>`, or
+#: failing that `<root>/<name>`.
+VITEST_ENVIRONMENTS: Final = frozenset({"node", "jsdom", "happy-dom", "edge-runtime"})
+#: The vitest config option (inside `test`) naming the environment.
+VITEST_ENVIRONMENT_KEY: Final = "environment"
+#: Test files whose docblock is read at most; past it the scan blocks.
+MAX_TEST_FILES: Final = 50_000
 #: Config files read, by name at any depth (outside node_modules), ignoring case.
 SCANNED_NAMES: Final = (
     "package.json",
@@ -462,6 +573,8 @@ class _Found:
     script_values: list[tuple[str, str, str | None]] = field(default_factory=list)
     #: (flag, why) for script options the scan cannot place: they block
     script_blocks: list[tuple[str, str]] = field(default_factory=list)
+    #: a package.json's `mocha` key, read after the walk (`_scan_mocha`)
+    mocha_section: Any = None
 
     def _check(self) -> None:
         if len(self.values) + len(self.roots) + len(self.follows) + len(self.projects) > MAX_VALUES:
@@ -501,6 +614,8 @@ def _from_json(data: Any, found: _Found, depth: int = 0) -> None:
                     found.add_follow(key, values)
                 else:
                     found.add(key, values)
+            elif key in REPORTER_KEYS:
+                found.add(key, _reporter_names(value))
             elif key in ROOT_KEYS:
                 found.add_root(
                     [_Name(value) if isinstance(value, str) else _Unread(json.dumps(value)[:60])]
@@ -512,6 +627,15 @@ def _from_json(data: Any, found: _Found, depth: int = 0) -> None:
     elif isinstance(data, list):
         for item in data:
             _from_json(item, found, depth + 1)
+
+
+def _reporter_names(value: Any) -> list[_Value]:
+    """jest's coverage reporters: each a name, or `[name, options]`."""
+    out: list[_Value] = []
+    for item in value if isinstance(value, list) else [value]:
+        name = item[0] if isinstance(item, list) and item else item
+        out.append(_Name(name) if isinstance(name, str) else _Unread(json.dumps(item)[:60]))
+    return out
 
 
 def _json_projects(key: str, value: Any, found: _Found, depth: int) -> None:
@@ -528,10 +652,11 @@ def _json_projects(key: str, value: Any, found: _Found, depth: int) -> None:
 
 def _runner_name(token: str) -> str | None:
     """The runner a command word runs: `jest`, `jest@29`, `node_modules/.bin/jest`,
-    `node_modules/jest/bin/jest.js`."""
+    `node_modules/jest/bin/jest.js`, mocha's `_mocha` (which runs in the same process)."""
     name = posixpath.basename(token).partition("@")[0]
     for suffix in (".js", ".mjs", ".cjs"):
         name = name.removesuffix(suffix)
+    name = "mocha" if name == "_mocha" else name
     return name if name in _RUNNER_FLAGS else None
 
 
@@ -628,6 +753,23 @@ def _flag_values(runner: str, tokens: list[str], start: int) -> Iterator[tuple[s
             yield canonical, None
 
 
+def _mocha_specs(words: list[str], start: int) -> Iterator[str]:
+    """mocha's positional spec arguments: the words that are neither options nor their
+    values (`mocha --timeout 5000 'test/**/*.js'`)."""
+    i = start
+    while i < len(words):
+        word = words[i]
+        i += 1
+        if word == "--":
+            yield from words[i:]
+            return
+        if word.startswith("-"):
+            if "=" not in word and word in _MOCHA_VALUE_FLAGS:
+                i += 1
+            continue
+        yield word
+
+
 def _passes_flag(words: list[str]) -> bool:
     """Whether a package-manager or monorepo command passes a runner option on: npm, turbo,
     lerna and nx pass what follows `--`; yarn, pnpm and bun pass every later word too."""
@@ -713,13 +855,19 @@ class _Scripts:
         self.texts = texts
         self.found = found
         self.placed = 0  # options placed or blocked so far: the safety net compares it
+        #: whether a script may run mocha, so arguments passed to a script may be its specs
+        self.mocha_here = any(_MOCHA_WORD.search(text) for text in texts.values())
 
     def block(self, key: str, why: str) -> None:
         self.placed += 1
         self.found.script_blocks.append((key, why))
 
     def read(self, script: str, depth: int = 0) -> None:
-        if not _ALL_FLAGS.search(script):
+        if not (
+            _ALL_FLAGS.search(script)
+            or _MOCHA_WORD.search(script)
+            or (self.mocha_here and _PM_WORD.search(script))
+        ):
             return
         if depth > MAX_SCRIPT_DEPTH:
             self.block(_first_flag(script.split()), f"commands nested past {MAX_SCRIPT_DEPTH}")
@@ -734,9 +882,15 @@ class _Scripts:
             if words[0] in _DIRECTORY_CHANGES:
                 moved = True
                 continue
-            if not _ALL_FLAGS.search(" ".join(words)):
+            joined = " ".join(words)
+            options = bool(_ALL_FLAGS.search(joined)) or self.passes_specs(words)
+            if not options and not (
+                self.mocha_here
+                and _PM_WORD.search(joined)
+                and any(_has_space(w) or _SCRIPT_SHORTHAND.fullmatch(w) for w in words[1:])
+            ):  # nothing a runner reads, nor a quoted command that may pass mocha specs
                 continue
-            if moved and self.runs_a_runner(words, depth):
+            if moved and options and self.runs_a_runner(words, depth):
                 self.block(_first_flag(words), "a runner started after `cd`, elsewhere")
                 continue
             before = self.placed
@@ -744,6 +898,15 @@ class _Scripts:
             if self.placed == before and _unplaced_option(words):
                 # a runner's option that no rule above placed: where it lands is unknown
                 self.block(_first_flag(words), "a runner option the scan could not place")
+
+    def passes_specs(self, words: list[str]) -> bool:
+        """Whether a command gives mocha spec arguments: mocha's own (`mocha test/a.js`), or
+        a package manager's to a script, which may run mocha (`npm test -- test/a.js`)."""
+        at = next((i for i, w in enumerate(words) if _runner_name(w) == "mocha"), None)
+        if at is not None:
+            return any(_mocha_specs(words, at + 1))
+        called = _called_script(words) if words[0] in _PACKAGE_MANAGERS else None
+        return self.mocha_here and called is not None and any(_passed_specs(words, called[1]))
 
     def runs_a_runner(self, words: list[str], depth: int) -> bool:
         reached = self.reach(words, depth + 1, set())
@@ -815,6 +978,10 @@ class _Scripts:
                 continue  # a package (`ts-jest`)
             else:
                 self.found.config_args.append((runner, flag, value))
+        if runner == "mocha":
+            self.found.script_values.extend(
+                ("mocha", "--spec", w) for w in _mocha_specs(words, start)
+            )
 
     def package_manager(self, words: list[str], depth: int) -> None:
         if words[0] == "bun":
@@ -848,14 +1015,24 @@ class _Scripts:
             return
         reached = self.runners_of(name, depth + 1, set())
         key = _first_flag(words[after:])
+        passed = _passed(words, after)
+        flags = any(w.partition("=")[0] in _ANY_FLAG for w in passed)
         if reached is None:
-            self.block(key, f"options passed to {name!r}, which cannot be followed")
+            if flags or self.passes_specs(words):
+                self.block(key, f"options passed to {name!r}, which cannot be followed")
             return
         runners = reached & _RUNNER_FLAGS.keys()
-        if _MOVES in reached:
+        if not flags:  # spec arguments, if any: only mocha loads them
+            if "mocha" not in runners:
+                return
+            if _MOVES in reached or len(runners) > 1:
+                self.block(key, f"arguments passed to {name!r}, which may run mocha elsewhere")
+            else:
+                self.direct("mocha", passed, 0)
+        elif _MOVES in reached:
             self.block(key, f"options passed to {name!r}, which runs a runner elsewhere")
         elif len(runners) == 1:
-            self.direct(next(iter(runners)), words, after)
+            self.direct(next(iter(runners)), passed, 0)
         elif runners or (_OTHER not in reached and _TEST_SCRIPT.search(name)):
             # several runners, or a test script run by a wrapper; the command passes an
             # option (`read` reaches here only then)
@@ -951,6 +1128,19 @@ class _Scripts:
         if name in self.texts:
             return self.runners_of(name, depth + 1, visiting)
         return self.reach(words[after - 1 :], depth, visiting)  # shorter each time
+
+
+def _passed(words: list[str], after: int) -> list[str]:
+    """What a package-manager call passes to the script it runs: the words after the script's
+    name, less the first `--` (npm's end of its own options)."""
+    rest = words[after:]
+    if "--" in rest:
+        rest.remove("--")
+    return rest
+
+
+def _passed_specs(words: list[str], after: int) -> Iterator[str]:
+    return _mocha_specs(_passed(words, after), 0)
 
 
 def _binary_command(words: list[str]) -> list[str]:
@@ -1616,7 +1806,12 @@ def _from_code(
     follow_imports: bool,
     vite: bool = False,
     workspace: bool = False,
+    mocha: bool = False,
 ) -> None:
+    """Reads a jest/vitest config, or with `mocha` a `.mocharc.js`, whose own option names
+    (`_MOCHA_KEYS`) are read instead and stored under their canonical names."""
+    keys: frozenset[str] = frozenset(_MOCHA_KEYS) if mocha else SETUP_KEYS | REPORTER_KEYS
+    assigned = keys if mocha else _ASSIGNED_KEYS | REPORTER_KEYS
     parser = tslp.get_parser(_language(path))
     root = parser.parse(source.encode("utf-8")).root_node
     evaluator = _Evaluator(root)
@@ -1667,7 +1862,7 @@ def _from_code(
             key, key_node, values = _text(node), node, [node]
         elif node.type == "assignment_expression":
             left = node.child_by_field_name("left")
-            key = _member_key(left, _ASSIGNED_KEYS)
+            key = _member_key(left, assigned)
             if key is not None:
                 key_node = left
                 right = node.child_by_field_name("right")
@@ -1689,17 +1884,25 @@ def _from_code(
                 prop = fn.child_by_field_name("property") if fn is not None else None
                 if fn is not None and prop is not None and _text(prop) in ("push", "unshift"):
                     target = fn.child_by_field_name("object")
-                    key = _member_key(target, SETUP_KEYS | PROJECT_KEYS)
+                    key = _member_key(target, keys if mocha else keys | PROJECT_KEYS)
                     key_node = target
                     args = node.child_by_field_name("arguments")
                     values = [a for a in args.named_children if a.type != "comment"] if args else []
         if key is None or key_node is None:
             continue
-        if key in SETUP_KEYS:
+        if key in keys:
             read.add(_span(key_node))
             if (inner := _member_name(key_node)) is not None:
                 read.add(_span(inner))
             for value_node in values:
+                if key in REPORTER_KEYS:
+                    found.add(key, _reporter_values(evaluator, value_node))
+                else:
+                    found.add(_MOCHA_KEYS[key] if mocha else key, evaluator.values(value_node))
+        elif mocha:
+            continue  # jest's and vitest's keys mean nothing to mocha
+        elif key == VITEST_ENVIRONMENT_KEY and vitest_family and _in_test(key_node):
+            for value_node in values:  # vitest's `test.environment`
                 found.add(key, evaluator.values(value_node))
         elif key in ROOT_KEYS:
             for value_node in values:
@@ -1718,8 +1921,39 @@ def _from_code(
             name = _string(node) if node.type == "string" else _text(node)
             if name is None or _span(node) in read:
                 continue
-            if name in SETUP_KEYS or (name in _UNREAD_PROJECT_KEYS and is_project_key(name, node)):
+            if mocha and node.type == "string" and not _is_key(node):
+                continue  # a value (`reporter: 'spec'`), not a computed option name
+            if name in keys or (
+                not mocha and name in _UNREAD_PROJECT_KEYS and is_project_key(name, node)
+            ):
                 found.mentions.append(name)
+
+
+def _is_key(node: Node) -> bool:
+    """Whether a string is used as a key: a pair's key, a computed key or a subscript."""
+    parent = node.parent
+    key = parent.child_by_field_name("key") if parent is not None else None
+    in_brackets = parent is not None and parent.type in (
+        "computed_property_name",
+        "subscript_expression",
+    )
+    return in_brackets or (key is not None and _span(key) == _span(node))
+
+
+def _reporter_values(evaluator: _Evaluator, node: Node) -> list[_Value]:
+    """jest's coverage reporters in code: each element a name or `[name, options]`."""
+    if node.type != "array":
+        return evaluator.values(node)
+    out: list[_Value] = []
+    for item in node.named_children:
+        if item.type == "comment":
+            continue
+        if item.type == "array":
+            first = next((c for c in item.named_children if c.type != "comment"), None)
+            out.extend(evaluator.values(first) if first is not None else [_Unread(_text(item))])
+        else:
+            out.extend(evaluator.values(item))
+    return out
 
 
 # ---------------------------------------------------------------- resolving names to tree files
@@ -1823,6 +2057,25 @@ def _resolve(
     return _Resolved(())  # a package name (`@testing-library/jest-dom`, `ts-jest`)
 
 
+def _ancestors(directory: str) -> list[str]:
+    """`directory` and every directory above it, up to the tree's root (`""`)."""
+    out = [directory]
+    while out[-1]:
+        out.append(posixpath.dirname(out[-1]))
+    return out
+
+
+def _reporter_files(config: str, name: str, paths: frozenset[str]) -> list[str]:
+    """The tree files a coverage reporter's name reaches from istanbul-reports' own `lib`
+    directory (`../../../tools/cov.js`), in any `node_modules` above the config."""
+    out: list[str] = []
+    for base in _ancestors(posixpath.dirname(config)):
+        target = _inside(posixpath.join(base, _REPORTERS_LIB, name))
+        if target and not _is_package_path(target):
+            out.extend(_existing(target, paths))
+    return out
+
+
 def _is_package_path(path: str) -> bool:
     """A path into installed packages, which are not repo files (as for `--showConfig`)."""
     parts = posixpath.normpath(path).split("/")
@@ -1924,6 +2177,359 @@ def _resolve_project(
     return _Resolved((), _warning(ScanIssue.MISSING, config, message, key))
 
 
+# ---------------------------------------------------------------- mocha
+
+
+def _spec_files(
+    config: str, key: str, pattern: str, cwds: list[str], paths: frozenset[str]
+) -> _Resolved:
+    """The test files a mocha spec names, from each directory mocha may run in: a file, every
+    file under a directory, or a glob's matches. One that matches nothing names nothing:
+    mocha warns and runs the rest."""
+    if _UNSUPPORTED_GLOB.search(pattern):
+        message = f"{config}: {key} names {pattern!r}, a glob form the scan does not expand"
+        return _Resolved((), _warning(ScanIssue.UNREAD_VALUE, config, message, key))
+    found: set[str] = set()
+    for base in cwds:
+        target = _inside(posixpath.join(base, pattern) if base else pattern)
+        if target is None:
+            continue  # outside the tree: not a repo file
+        if _GLOB_CHARS.search(target):
+            matcher = _glob_regex(target)
+            found.update(p for p in paths if matcher.fullmatch(p))
+        elif target in paths:
+            found.add(target)
+        elif hits := {target + e for e in EXTENSIONS} & paths:
+            found.update(hits)  # mocha tries the path with its extensions (`test/setup`)
+        else:
+            prefix = f"{target}/" if target else ""
+            found.update(p for p in paths if p.startswith(prefix))
+    return _Resolved(tuple(sorted(p for p in found if not _is_package_path(p))))
+
+
+def _mocha_resolve(
+    config: str, key: str, value: _Value, cwds: list[str], paths: frozenset[str]
+) -> _Resolved:
+    """The files one mocha option value names, from each directory mocha may run in (`cwds`):
+    a spec's test files, a `node-option` loader's module, a `file`, a module `require`d, a
+    `ui` or `reporter` path. A package name names nothing."""
+    kind = key.lstrip("-")
+    if isinstance(value, _Here) and kind == "spec":  # `path.join(__dirname, 'test/*.js')`
+        return _spec_files(config, key, value.text.strip(), [posixpath.dirname(config)], paths)
+    if isinstance(value, _Name):
+        text = value.text.strip()
+        if kind == "spec":
+            return _spec_files(config, key, text, cwds, paths)
+        if kind == "node-option":  # `require=./x`, `--import=./y`; other node options load nothing
+            name, eq, module = text.lstrip("-").partition("=")
+            if not eq or name not in _NODE_LOADERS:
+                return _Resolved(())
+            value = _Name(module)
+        elif kind in _MOCHA_FILE_KEYS and not text.startswith((".", "/")):
+            value = _Name(f"./{text}")  # always a path, from the run directory
+    return _resolve(config, key, value, cwds, paths)
+
+
+def _mocha_items(key: str, value: _Value) -> list[_Value]:
+    """One mocha option value as mocha reads it: a list option's text split on commas
+    (`--require a,b`, `require: 'a, b'`)."""
+    if isinstance(value, _Name) and key.lstrip("-") in _MOCHA_LISTS:
+        return [_Name(part) for part in re.split(r" *, *", value.text) if part.strip()]
+    return [value]
+
+
+def _strip_json_comments(text: str) -> str:
+    """JSON with `//` and `/* */` comments removed outside strings, as mocha reads
+    `.mocharc.json` and `.mocharc.jsonc` (strip-json-comments)."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == '"':
+            end = i + 1
+            while end < len(text) and text[end] != '"':
+                end += 2 if text[end] == "\\" else 1
+            out.append(text[i : end + 1])
+            i = end + 1
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            out.append(" ")
+            i = len(text) if end < 0 else end + 2
+        else:
+            out.append(char)
+            i += 1
+    return "".join(out)
+
+
+def _mocha_values(data: Any) -> list[tuple[str, _Value]]:
+    """The options that load code in a mocha config read as data (`_MOCHA_KEYS`), under their
+    canonical names. A value that is not text is one unread value: a YAML alias may make it
+    huge or circular, so it is never expanded."""
+    out: list[tuple[str, _Value]] = []
+    for key, value in data.items():
+        canonical = _MOCHA_KEYS.get(key) if isinstance(key, str) else None
+        if canonical is None:
+            continue
+        if canonical == "extends":
+            if isinstance(value, str):  # yargs ignores any other `extends`
+                out.append((canonical, _Name(value)))
+            continue
+        items = value if isinstance(value, list) else [value]
+        if all(isinstance(item, str) for item in items):
+            out.extend((canonical, _Name(item)) for item in items)
+        else:
+            out.append((canonical, _Unread(f"a {type(value).__name__} holding non-text")))
+    return out
+
+
+#: How a mocha config is read: found or named as an rc file (by its extension, as mocha
+#: does), a package file's `mocha` key, plain JSON (yargs' `extends`), or a section already
+#: read from a package.json.
+_MochaHow = Literal["rc", "package", "json", "section"]
+
+
+@dataclass
+class _MochaRead:
+    """What one mocha config holds: option values, the modules it imports (a `.mocharc.js`),
+    and problems."""
+
+    values: list[tuple[str, _Value]] = field(default_factory=list)
+    imports: list[_Value] = field(default_factory=list)
+    warnings: list[ScanWarning] = field(default_factory=list)
+
+
+def _read_mocha(
+    tree: TreeReader, paths: frozenset[str], path: str, how: _MochaHow, section: Any
+) -> _MochaRead:
+    def unreadable(why: str) -> _MochaRead:
+        message = f"{path}: {why}; what it loads is not classified"
+        return _MochaRead(warnings=[_warning(ScanIssue.UNREADABLE, path, message)])
+
+    if how == "section":
+        data = section
+    else:
+        source = tree.read_text(path)
+        if source is None:
+            return unreadable("could not be read (binary, a link or too large)")
+        lower = path.lower()
+        try:
+            if how in ("package", "json"):
+                data = json.loads(source)
+                if how == "package":
+                    data = data.get("mocha") if isinstance(data, dict) else None
+            elif lower.endswith((".yml", ".yaml")):
+                data = yaml.safe_load(source)
+            elif lower.endswith((".js", ".cjs")):
+                return _mocha_code(source, path, paths)
+            else:
+                data = json.loads(_strip_json_comments(source))
+        except (ValueError, yaml.YAMLError, RecursionError):
+            return unreadable("not valid JSON or YAML")
+    if data is None:
+        return _MochaRead()
+    if not isinstance(data, dict):
+        return unreadable("not a mapping of options")
+    return _MochaRead(values=_mocha_values(data))
+
+
+def _mocha_code(source: str, path: str, paths: frozenset[str]) -> _MochaRead:
+    """A `.mocharc.js` (or a module it imports): its options, read like a jest config's, and
+    its relative imports, which may hold the options it spreads in (`...require('./base')`).
+    A computed import name that may be a repo path blocks; a package name is P2-15f's."""
+    found = _Found()
+    try:
+        _from_code(source, path, found, follow_imports=True, mocha=True)
+    except (_TooMuchError, RecursionError):
+        message = f"{path}: too large or nested too deep to read; not classified"
+        return _MochaRead(warnings=[_warning(ScanIssue.TOO_DEEP, path, message)])
+    warnings = [
+        _warning(
+            ScanIssue.UNREAD_MENTION,
+            path,
+            f"{path}: {name} is used in a way that cannot be read without running the config "
+            "(a spread, a call, a computed key); what it loads is not classified",
+            name,
+        )
+        for name in sorted(set(found.mentions))
+    ]
+    warnings.extend(
+        _warning(
+            ScanIssue.UNREAD_VALUE,
+            path,
+            f"{path}: loads a computed module name {module!r} that may be a repo path; it is "
+            "not followed",
+            "import",
+        )
+        for module in found.computed
+        if _may_be_repo_path(module, posixpath.dirname(path), paths)
+    )
+    return _MochaRead(found.values, [v for _, v in found.follows], warnings)
+
+
+def _scan_mocha(
+    tree: TreeReader,
+    paths: frozenset[str],
+    named: Mapping[tuple[str, _MochaHow], set[str]],
+    sections: Mapping[str, Any],
+) -> tuple[set[str], set[str], list[ScanWarning]]:
+    """What mocha loads as test code: (files, config files, warnings). mocha finds a
+    `.mocharc.*` by walking up from the directory it runs in, so one found by name is read
+    for its own directory and every package below it; one a script names (`--config`,
+    `--package`) for that script's package; a package.json's `mocha` key for its package.
+    mocha resolves every name from the directory it runs in. `extends` (yargs) is followed
+    when it looks like a JSON path: a base read with the same directories, plus its own for a
+    nested `extends`."""
+    package_dirs = [
+        posixpath.dirname(p)
+        for p in paths
+        if posixpath.basename(p) == "package.json" and not _skipped(p)
+    ]
+    work: dict[tuple[str, _MochaHow], set[str]] = {}
+    for path in sorted(paths):
+        here = posixpath.dirname(path)
+        if posixpath.basename(path) in MOCHA_NAMES and not _skipped(path):
+            below = {d for d in package_dirs if not here or d == here or d.startswith(f"{here}/")}
+            work[(path, "rc")] = {here} | below
+    for path in sections:
+        work[(path, "section")] = {posixpath.dirname(path)}
+    for item, cwds in named.items():
+        work.setdefault(item, set()).update(cwds)
+    queue = [(item, cwds, 0) for item, cwds in sorted(work.items())]  # hops from a config
+    #: each file is read once per set of run directories: a base two configs share is
+    #: read for both
+    seen = {(path, how, frozenset(cwds)) for (path, how), cwds in work.items()}
+    files: set[str] = set()
+    configs: set[str] = set()
+    warnings: list[ScanWarning] = []
+    read = 0
+    while queue:
+        (path, how), cwds, hops = queue.pop(0)
+        if read == MAX_CONFIG_FILES:
+            message = f"more than {MAX_CONFIG_FILES} mocha config files; the rest were not read"
+            warnings.append(_warning(ScanIssue.TOO_MANY, "", message))
+            break
+        read += 1
+        found = _read_mocha(tree, paths, path, how, sections.get(path))
+        warnings.extend(found.warnings)
+        if found.imports and hops >= MAX_HOPS:
+            message = (
+                f"{path}: imports more modules ({len(found.imports)}) more than {MAX_HOPS} steps "
+                "from a mocha config; they were not read"
+            )
+            warnings.append(_warning(ScanIssue.TOO_FAR, path, message))
+        for module in found.imports if hops < MAX_HOPS else ():  # node: from the file's directory
+            result = _resolve(path, "import", module, [], paths)
+            if result.warning is not None:
+                warnings.append(result.warning)
+            for target in result.files:
+                configs.add(target)
+                if (target, "rc", frozenset(cwds)) not in seen:
+                    seen.add((target, "rc", frozenset(cwds)))
+                    queue.append(((target, "rc"), cwds, hops + 1))
+        bases = sorted(cwds)
+        for key, value in found.values:
+            if key != "extends":
+                for part in _mocha_items(key, value):
+                    result = _mocha_resolve(path, key, part, bases, paths)
+                    files.update(result.files)
+                    if result.warning is not None:
+                        warnings.append(result.warning)
+                continue
+            if isinstance(value, _Name):
+                text = value.text.strip()
+                if not _EXTENDS_PATH.search(text):
+                    continue  # a package: P2-15f reads repo packages
+                value = _Name(text if text.startswith((".", "/")) else f"./{text}")
+            result = _resolve(path, key, value, bases, paths)
+            if result.warning is not None:
+                warnings.append(result.warning)
+            for target in result.files:
+                configs.add(target)
+                if (target, "json", frozenset(cwds)) not in seen:
+                    seen.add((target, "json", frozenset(cwds)))
+                    queue.append(((target, "json"), cwds, hops))
+    return files, configs, list(dict.fromkeys(warnings))
+
+
+# ---------------------------------------------------------------- jest environment docblocks
+
+
+def _docblock_environments(
+    tree: TreeReader, paths: frozenset[str]
+) -> tuple[set[str], list[ScanWarning]]:
+    """The environments test files name. jest reads `@jest-environment` in the block comment
+    that opens the file and resolves a path from the project root, which is one of the
+    directories above the test file, so each is tried and every match counts; a name is a
+    package (`jsdom`). vitest takes a name (`[\\w-]+`) anywhere in the file and, unless it is
+    one of its own, loads the package `vitest-environment-<name>` or else `<root>/<name>`: a
+    name with no such file is taken for a package."""
+    classifier = D2Classifier()
+    tests = [
+        p
+        for p in sorted(paths)
+        if posixpath.splitext(p)[1].lower() in _CODE_EXTENSIONS
+        and not _skipped(p)
+        and classifier.is_test_file(p)
+    ]
+    warnings: list[ScanWarning] = []
+    if len(tests) > MAX_TEST_FILES:
+        message = (
+            f"more than {MAX_TEST_FILES} test files; the docblocks of the rest (from "
+            f"{tests[MAX_TEST_FILES]} on, in path order) were not read"
+        )
+        warnings.append(_warning(ScanIssue.TOO_MANY, "", message))
+        tests = tests[:MAX_TEST_FILES]
+    files: set[str] = set()
+    for test in tests:
+        source = tree.read_text(test)
+        if source is None:
+            continue
+        ancestors = _ancestors(posixpath.dirname(test))
+        for name, value in _jest_pragmas(source):
+            if name == "jest-environment" and value:  # jest ignores an empty one
+                result = _resolve(test, "@jest-environment", _Name(value), ancestors, paths)
+                files.update(result.files)
+                if result.warning is not None:
+                    warnings.append(result.warning)
+        vitest = _VITEST_ENVIRONMENT.search(source)
+        if vitest is not None and vitest[1] not in VITEST_ENVIRONMENTS:
+            files.update(
+                _resolve(test, "@vitest-environment", _Name(vitest[1]), ancestors, paths).files
+            )
+    return files, warnings
+
+
+def _js_trim(text: str) -> str:
+    return re.sub(rf"\A[{_JS_SPACE}]+|[{_JS_SPACE}]+\Z", "", text)
+
+
+def _jest_pragmas(source: str) -> list[tuple[str, str]]:
+    """jest-docblock's `parse(extract(source))`: each `@name value` in the block comment that
+    opens the file, a value on the line after its name joined to it, a `//` comment dropped."""
+    match = _DOCBLOCK.match(source)
+    if match is None:
+        return []
+    block = _DOCBLOCK_LINE.sub(r"\1", _DOCBLOCK_END.sub("", _DOCBLOCK_START.sub("", match[1])))
+    previous = None
+    while previous != block:  # each pass joins a value to its name; it ends when none is left
+        previous = block
+        block = _DOCBLOCK_MULTILINE.sub(lambda m: f"\n{m[1]} {m[2]}\n", block)
+    return [
+        (m[1], _js_trim(_DOCBLOCK_COMMENT.sub("", m[2]))) for m in _DOCBLOCK_PRAGMA.finditer(block)
+    ]
+
+
+_CODE_EXTENSIONS: Final = frozenset(e for e in EXTENSIONS if e != ".json")
+
+
+def _skipped(path: str) -> bool:
+    """A path inside installed packages, never read as repo config or tests."""
+    return any(p in _SKIP_DIRS for p in path.split("/")[:-1]) or _is_package_path(path)
+
+
 def _scanned_configs(paths: frozenset[str]) -> list[str]:
     def wanted(path: str) -> bool:
         parts = path.split("/")
@@ -1961,6 +2567,7 @@ def _read_config(
                     found.package_name = data["name"]
                 if isinstance(data, dict):
                     _script_config_args(data.get("scripts"), found)
+                    found.mocha_section = data.get("mocha")
                 data = data.get("jest") if isinstance(data, dict) else None
                 if not isinstance(data, dict):
                     return found, None
@@ -2009,6 +2616,10 @@ def setup_files(tree: TreeReader) -> SetupScan:
     named_targets: set[str] = set()  # configs a script or a project names: read in full
     module_targets: set[str] = set()  # modules a config loads (preset, import): preset-like
     workspace_files: set[str] = set()  # files named as a vitest workspace
+    mocha_named: dict[
+        tuple[str, _MochaHow], set[str]
+    ] = {}  # mocha configs scripts name: their cwds
+    mocha_sections: dict[str, Any] = {}  # package.json `mocha` keys
     #: Setup values, resolved after the walk, when every preset-like module is known.
     pending: list[tuple[str, str, _Value, list[str]]] = []
 
@@ -2046,6 +2657,8 @@ def setup_files(tree: TreeReader) -> SetupScan:
             continue
         if found.package_name is not None:
             package_names.add(found.package_name)
+        if found.mocha_section is not None:
+            mocha_sections[config] = found.mocha_section
         presets = [  # a preset named like a package is loaded like one
             v.text
             for k, v in found.follows
@@ -2134,13 +2747,20 @@ def setup_files(tree: TreeReader) -> SetupScan:
                     flag,
                 )
             )
-        for _, flag, raw in found.script_values:  # resolved from the package's directory
+        for flag_runner, flag, raw in found.script_values:  # from the package's directory
             dynamic = raw is None or not raw or bool(set(raw) & set("$`%"))
             setup_value: _Value = _Unread((raw or flag)[:60]) if dynamic else _Name(raw or "")
-            result = _resolve(config, flag, setup_value, [], paths)
-            files.update(result.files)
-            if result.warning is not None:
-                warnings.append(result.warning)
+            if flag_runner == "mocha":
+                results = [
+                    _mocha_resolve(config, flag, item, [here], paths)
+                    for item in _mocha_items(flag, setup_value)
+                ]
+            else:
+                results = [_resolve(config, flag, setup_value, [], paths)]
+            for result in results:
+                files.update(result.files)
+                if result.warning is not None:
+                    warnings.append(result.warning)
         for named_runner, key, result in named:
             if result.warning is not None:
                 warnings.append(result.warning)
@@ -2154,8 +2774,10 @@ def setup_files(tree: TreeReader) -> SetupScan:
                     workspace_files.add(target)
                 if _NOT_A_CONFIG.match(posixpath.basename(target)) is None:
                     configs.add(target)
-                if named_runner == "mocha":
-                    continue  # a mocha config is a test config; what it loads: P2-15e
+                if named_runner == "mocha":  # read after the walk, from the script's package
+                    how: _MochaHow = "package" if key == "--package" else "rc"
+                    mocha_named.setdefault((target, how), set()).add(here)
+                    continue
                 if named_runner is None:
                     runners.setdefault(target, set()).update(runners[config])
                     edges.append((config, target))
@@ -2184,10 +2806,29 @@ def setup_files(tree: TreeReader) -> SetupScan:
     # may also be loaded by another config (a shared base), and then its `<rootDir>` and `./`
     # names belong to whichever project uses it.
     for config, key, value, roots in pending:
+        plain = value.text.strip() if isinstance(value, _Name) else None
+        if key == VITEST_ENVIRONMENT_KEY and plain in VITEST_ENVIRONMENTS:
+            continue  # vitest's own
         result = _resolve(config, key, value, roots, paths, anywhere=preset_like(config))
         files.update(result.files)
-        if result.warning is not None:
+        climbed = (
+            _reporter_files(config, plain, paths)
+            if key in REPORTER_KEYS and plain is not None
+            else []
+        )
+        files.update(climbed)
+        if result.warning is not None and not (
+            key in REPORTER_KEYS and (climbed or result.warning.kind == ScanIssue.MISSING)
+        ):  # a coverage reporter jest cannot find fails quietly: it loads nothing
             warnings.append(result.warning)
+    environments, environment_warnings = _docblock_environments(tree, paths)
+    files.update(environments)
+    warnings.extend(environment_warnings)
+    mocha_files, mocha_configs, mocha_warnings = _scan_mocha(
+        tree, paths, mocha_named, mocha_sections
+    )
+    files.update(mocha_files)
+    configs.update(mocha_configs)
 
     # A module reached first from one runner's configs may be reached later through a module
     # another runner also loads: spread the runners along the follow edges until nothing
@@ -2219,7 +2860,10 @@ def setup_files(tree: TreeReader) -> SetupScan:
 
     return SetupScan(
         files=frozenset(files),
-        warnings=tuple(replace(w, runner=runner_of(w.path)) for w in warnings),
+        warnings=(
+            *(replace(w, runner=runner_of(w.path)) for w in warnings),
+            *(replace(w, runner="mocha") for w in mocha_warnings),
+        ),
         configs=frozenset(configs),
         workspace_imports=frozenset(importers),
     )

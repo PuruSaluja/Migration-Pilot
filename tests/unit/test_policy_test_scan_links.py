@@ -108,14 +108,16 @@ def test_the_runner_a_script_runs_labels_its_config() -> None:
     }
 
 
-def test_a_mocha_config_named_by_a_script_is_a_test_config_but_not_read_yet() -> None:
+def test_a_mocha_config_named_by_a_script_is_a_test_config_and_read() -> None:
+    # mocha resolves `./setup.js` from the directory it runs in (P2-15e), not the config's
     found = full(
         {
             "package.json": pkg({"test": "mocha --config test/mocha.custom.yml"}),
             "test/mocha.custom.yml": "require: ./setup.js\n",
+            "setup.js": "",
         }
     )
-    assert found.configs == {"test/mocha.custom.yml"}
+    assert (found.configs, found.files) == ({"test/mocha.custom.yml"}, {"setup.js"})
     assert found.warnings == ()
 
 
