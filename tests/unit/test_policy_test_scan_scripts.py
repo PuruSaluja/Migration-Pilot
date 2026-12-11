@@ -1010,3 +1010,43 @@ def test_a_moved_command_given_no_runner_option_reads_nothing() -> None:
     # doppler's own `-c` (its config) is before `--`; the moved command gets no option
     script = "doppler run -c ci -- env -C packages/web npm run build"
     assert nothing(full({"package.json": pkg({"build": "tsc", "ci": script})}))
+
+
+# ---------------------------------------------------------------- final review (P2-15g)
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "bash -oc pipefail 'jest -c jest.ci.js'",
+        "bash -c -o pipefail 'jest -c jest.ci.js'",
+        "bash -Oc extglob 'jest -c jest.ci.js'",
+        "bash -c -- 'jest -c jest.ci.js'",
+        "bash --rcfile ./ci.rc -c 'jest -c jest.ci.js'",
+        "bash --init-file=./ci.rc -c 'jest -c jest.ci.js'",
+    ],
+)
+def test_the_shell_command_is_the_first_word_past_every_option_and_value(script: str) -> None:
+    assert read_cfg(scripts(ci=script))
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "# run unit tests \\\njest -c jest.ci.js",
+        "tsc --noEmit # types \\\njest -c jest.ci.js",
+        "echo done\\\\\njest -c jest.ci.js",
+        "echo 'a \\\nb' && jest -c jest.ci.js",  # a quote spans lines
+    ],
+)
+def test_a_backslash_joins_lines_only_where_the_shell_joins_them(script: str) -> None:
+    assert read_cfg(scripts(ci=script))
+
+
+def test_a_backslash_newline_inside_a_quoted_command_joins_the_words() -> None:
+    assert read_cfg(scripts(ci='sh -c "jest \\\n -c jest.ci.js"'))
+
+
+def test_a_shell_without_c_runs_a_file_even_one_named_like_a_command() -> None:
+    # bash runs a file named "jest -c jest.ci.js"; the words are not a command
+    assert nothing(full({"package.json": pkg({"ci": "bash -e 'jest -c jest.ci.js'"}), **CFG}))

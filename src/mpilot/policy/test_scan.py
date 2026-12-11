@@ -237,6 +237,8 @@ _WRAPPER_MOVES: Final[Mapping[str, frozenset[str]]] = {
     "env": frozenset({"-C", "--chdir"}),
 }
 _SHELLS: Final = frozenset({"sh", "bash", "zsh", "dash"})
+#: Long shell options that take a value.
+_SHELL_FILE_OPTIONS: Final = frozenset({"--rcfile", "--init-file"})
 #: Tools that run a script in every package and pass it what follows `--`.
 _MONOREPO_TOOLS: Final = frozenset({"turbo", "lerna", "nx"})
 _DIRECTORY_CHANGES: Final = frozenset({"cd", "pushd"})
@@ -677,23 +679,26 @@ def _unplaced_option(words: list[str]) -> bool:
 
 
 def _shell_command(words: list[str]) -> str | None:
-    """The command string a shell runs: the word after `-c`, alone or in a cluster
-    (`bash -lc '...'`, `sh -euc '...'`), past the value of `-o`/`-O`, alone or ending a
-    cluster (`bash -o pipefail -c '...'`, `bash -eo pipefail -c '...'`). None when it runs a
-    file."""
-    i = 1
+    """The command string a shell runs with `-c`: the first word past every option, wherever
+    `-c` stands in them (`bash -lc '...'`, `bash -c -e '...'`), each `o`/`O` in a cluster
+    taking the next word as its value (`bash -eo pipefail -c '...'`, `bash -oc pipefail
+    '...'`), and `--rcfile`/`--init-file` theirs. None without `-c`: it runs a file."""
+    i, runs_string = 1, False
     while i < len(words):
         word = words[i]
-        if word.startswith("--"):  # `--login`, and `--` itself
+        if word == "--":
             i += 1
-            continue
-        if not word.startswith(("-", "+")):
-            return None
-        after = i + (2 if word[-1] in "oO" else 1)  # `-o pipefail`: the value is not a file
-        if "c" in word[1:]:
-            return next((w for w in words[after:] if w != "--" and not _is_option(w)), None)
-        i = after
-    return None
+            break
+        if word in _SHELL_FILE_OPTIONS:
+            i += 2
+        elif word.startswith("--"):  # `--login`, `--rcfile=f`
+            i += 1
+        elif word.startswith(("-", "+")) and len(word) > 1:
+            runs_string = runs_string or "c" in word[1:]
+            i += 1 + sum(char in "oO" for char in word[1:])
+        else:
+            break
+    return words[i] if runs_string and i < len(words) else None
 
 
 class _Scripts:
@@ -992,13 +997,14 @@ def _closing_paren(line: str, start: int) -> int | None:
     return None
 
 
-def _line_commands(line: str) -> list[list[str]] | None:
-    """One line's commands as shell words, the way the shell splits them: quotes and a
-    backslash keep separators in a word; `$(...)` and backticks are one word (`$SUBST`, a
-    value that needs the shell); `&&`, `||`, `;`, `|`, `&` and parentheses outside them end a
-    command; a redirection is dropped with its target (and a file-descriptor number before
-    it); a `#` that starts a word starts a comment. None when a quote or a substitution does
-    not close."""
+def _shell_commands(line: str) -> list[list[str]] | None:
+    """A script's commands as shell words, the way the shell splits them: quotes and a
+    backslash keep separators in a word, and a backslash before a new line (outside single
+    quotes and comments) joins the lines; `$(...)` and backticks are one word (`$SUBST`, a
+    value that needs the shell); new lines, `&&`, `||`, `;`, `|`, `&` and parentheses outside
+    them end a command; a redirection is dropped with its target (and a file-descriptor
+    number before it); a `#` that starts a word starts a comment, to the end of its line.
+    None when a quote or a substitution does not close."""
     commands: list[list[str]] = []
     current: list[str] = []
     word: list[str] | None = None  # None between words
@@ -1026,6 +1032,9 @@ def _line_commands(line: str) -> list[list[str]] | None:
             word = [*(word or []), text]
             i = close + 1
         elif char == "\\":
+            if line.startswith(("\n", "\r\n"), i + 1):  # a continued line
+                i = line.index("\n", i) + 1
+                continue
             word = [*(word or []), line[i + 1 : i + 2]]
             i += 2
         elif line.startswith("$(", i) or char == "`":
@@ -1034,11 +1043,19 @@ def _line_commands(line: str) -> list[list[str]] | None:
                 return None
             word = [*(word or []), "$SUBST"]
             i = end + 1
+        elif char == "\n":
+            finish()
+            commands.append(current)
+            current = []
+            i += 1
         elif char.isspace():
             finish()
             i += 1
         elif char == "#" and word is None:
-            break
+            end = line.find("\n", i)
+            if end < 0:
+                break
+            i = end
         elif char in "<>" or line.startswith("&>", i):
             if word is not None and "".join(word).isdigit():
                 word = None  # `2>&1`: the descriptor, not an argument
@@ -1060,16 +1077,10 @@ def _line_commands(line: str) -> list[list[str]] | None:
 
 
 def _commands(script: str) -> list[list[str]] | None:
-    """A script's commands as shell words (`_line_commands`, line by line); None when its
-    shell syntax does not close."""
-    commands: list[list[str]] = []
-    script = re.sub(r"\\\r?\n", "", script)  # a backslash ending a line joins the next
-    for line in script.splitlines():
-        parsed = _line_commands(line)
-        if parsed is None:
-            return None
-        commands.extend(c for c in parsed if c)
-    return commands
+    """A script's non-empty commands as shell words (`_shell_commands`); None when its shell
+    syntax does not close."""
+    parsed = _shell_commands(script)
+    return None if parsed is None else [c for c in parsed if c]
 
 
 def _script_config_args(scripts: Any, found: _Found) -> None:
