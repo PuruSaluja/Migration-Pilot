@@ -524,7 +524,9 @@ def test_too_many_configs_is_never_waived(monkeypatch: pytest.MonkeyPatch) -> No
     assert [w.kind for w in merge(files, jest_says()).blocking] == [ScanIssue.TOO_MANY]
 
 
-def test_nothing_is_waived_while_a_config_imports_a_package_of_this_repo() -> None:
+def test_a_repo_package_a_config_imports_is_read_so_the_waiver_holds() -> None:
+    # P2-15f: the package's entry is read as a config module, so jest's answer stands in for
+    # the unread setup value as for any other
     files = {
         "package.json": json.dumps({"name": "root", "workspaces": ["packages/*"]}),
         "packages/jest-base/package.json": json.dumps({"name": "@org/jest-base"}),
@@ -533,14 +535,36 @@ def test_nothing_is_waived_while_a_config_imports_a_package_of_this_repo() -> No
         "s.js": "",
     }
     merged = merge(files, jest_says("s.js"))
-    assert {w.kind for w in merged.blocking} == {ScanIssue.UNREAD_VALUE, ScanIssue.UNREAD_MENTION}
+    assert merged.blocking == ()
+    assert any(w.waived_by for w in merged.warnings)
+    assert merged.classifier.is_test_config("packages/jest-base/index.js")
+
+
+def test_nothing_is_waived_while_a_repo_package_a_config_imports_is_unread() -> None:
+    files = {
+        "package.json": json.dumps({"name": "root", "workspaces": ["packages/*"]}),
+        "packages/jest-base/package.json": json.dumps(
+            {"name": "@org/jest-base", "main": "dist/index.js"}  # built: not in the tree
+        ),
+        "jest.config.js": "module.exports = { setupFiles: require('@org/jest-base').setupFiles };",
+        "s.js": "",
+    }
+    merged = merge(files, jest_says("s.js"))
+    assert ScanIssue.WORKSPACE_IMPORT in {w.kind for w in merged.blocking}
     assert not any(w.waived_by for w in merged.warnings)
-    assert [w.path for w in merged.warnings if w.kind is ScanIssue.WORKSPACE_IMPORT] == [
-        "jest.config.js"
-    ]
-    # an npm package by name is not this repo's code: the waiver holds
-    files["jest.config.js"] = "module.exports = { setupFiles: require('ts-jest/x').setupFiles };"
-    assert merge(files, jest_says("s.js")).blocking == ()
+
+
+def test_an_unread_repo_package_in_a_fixture_does_not_stop_the_waiver() -> None:
+    # a fixture's findings never block, so they do not refuse the waiver either
+    files = {
+        **DYNAMIC_TREE,
+        "packages/b/package.json": json.dumps({"name": "@org/b", "main": "dist/i.js"}),
+        "test/fixtures/app/jest.config.js": "module.exports = require('@org/b');",
+    }
+    files.pop("vitest.config.ts", None)
+    merged = merge(files, jest_says("s.js"))
+    assert merged.blocking == ()
+    assert any(w.kind is ScanIssue.WORKSPACE_IMPORT and not w.blocking for w in merged.warnings)
 
 
 def test_config_modules_too_far_away_are_never_waived() -> None:
@@ -610,7 +634,7 @@ def test_without_a_resolved_config_nothing_changes() -> None:
 
 
 @pytest.mark.parametrize("where", ["config", "package.json"])
-def test_a_preset_naming_a_package_of_this_repo_stops_the_waiver(where: str) -> None:
+def test_a_preset_naming_a_package_of_this_repo_is_read_or_stops_the_waiver(where: str) -> None:
     files = {
         "package.json": json.dumps({"name": "root"}),
         "packages/jest-base/package.json": json.dumps({"name": "@org/jest-base"}),
@@ -624,10 +648,17 @@ def test_a_preset_naming_a_package_of_this_repo_stops_the_waiver(where: str) -> 
         )
     else:
         files["package.json"] = json.dumps({"name": "root", "jest": {"preset": "@org/jest-base"}})
+    # the preset's `jest-preset.js` is read (P2-15f), so the waiver holds
+    assert merge(files, jest_says("s.js")).blocking == ()
+    # with no `jest-preset` in the tree it cannot be read: it blocks, and nothing is waived
+    del files["packages/jest-base/jest-preset.js"]
     merged = merge(files, jest_says("s.js"))
-    assert [(w.kind, w.path) for w in merged.blocking] == [
-        (ScanIssue.UNREAD_VALUE, "jest.config.js")
-    ]
+    blocking = sorted((w.kind, w.path) for w in merged.blocking)
+    assert (
+        ScanIssue.WORKSPACE_IMPORT,
+        "package.json" if where != "config" else "jest.config.js",
+    ) in blocking
+    assert not any(w.waived_by for w in merged.warnings)
     # a preset from npm is not this repo's code: the waiver holds
     files["packages/jest-base/package.json"] = json.dumps({"name": "@org/other"})
     assert merge(files, jest_says("s.js")).blocking == ()

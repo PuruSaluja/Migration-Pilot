@@ -55,6 +55,10 @@ neither is a repo file.
   `test.environment`, names `<root>/<name>` when there is one; jest's `coverageReporters` name
   setup files, never missing (istanbul-reports loads a package, an absolute path or a path
   climbing out of its `lib` directory, and fails quietly otherwise).
+- **packages of this repository** (P2-15f, `_Packages`, `_repo_package`): a bare name a config
+  imports, a `preset` by name, or a setup, mocha or docblock value naming a repo package
+  loads that package's entry (every `exports` condition, `main`, `module`, `browser`, index,
+  subpaths), read as a config module or classified; one with no entry in the tree blocks.
 
 When jest's own resolved config is available (`policy/runner_config.py`, `jest --showConfig`
 run at baseline), `build_classifier(resolved=...)` adds the files it names, and a blocking
@@ -463,6 +467,7 @@ BLOCKING_ISSUES: Final = frozenset(
         ScanIssue.TOO_FAR,
         ScanIssue.UNTRACKED,
         ScanIssue.MISSING,
+        ScanIssue.WORKSPACE_IMPORT,
     }
 )
 #: Blocking issues jest's resolved config can stand in for: a setup option's value or use that
@@ -492,7 +497,7 @@ class SetupScan:
     files: frozenset[str]
     warnings: tuple[ScanWarning, ...] = ()
     configs: frozenset[str] = frozenset()  # config modules loaded by a jest/vitest config
-    #: Configs that import a package of this repo by name (not read; P2-15f).
+    #: Configs naming a package of this repo whose code could not be read (P2-15f).
     workspace_imports: frozenset[str] = frozenset()
 
 
@@ -565,7 +570,6 @@ class _Found:
     mentions: list[str] = field(default_factory=list)  # setup options used but not read
     bare: list[str] = field(default_factory=list)  # modules imported by package name
     computed: list[str] = field(default_factory=list)  # computed names without a leading dot
-    package_name: str | None = None  # a package.json's `name`
     projects: list[tuple[str, _Value]] = field(default_factory=list)  # config files named
     #: (runner, flag, value) from package.json scripts; value None when it cannot be read
     config_args: list[tuple[str, str, str | None]] = field(default_factory=list)
@@ -1513,8 +1517,9 @@ def _import_argument(node: Node) -> Node | None:
 
 
 def _imported(node: Node) -> str | None:
-    """The specifier of `import ... from 'x'`, `import('x')`, `require('x')`, if a literal."""
-    if node.type == "import_statement":
+    """The specifier of `import ... from 'x'`, `export ... from 'x'`, `import('x')`,
+    `require('x')`, if a literal."""
+    if node.type in ("import_statement", "export_statement"):
         source = node.child_by_field_name("source")
         return _string(source) if source is not None else None
     fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
@@ -1571,6 +1576,243 @@ def _package_of(spec: str) -> str:
     """The package a bare import names: `@org/a/x` -> `@org/a`, `a/x` -> `a`."""
     parts = spec.split("/")
     return "/".join(parts[:2]) if spec.startswith("@") else parts[0]
+
+
+# ---------------------------------------------------------------- packages of this repository
+
+
+#: node's own modules: a bare name among them never loads a repo package of the same name.
+_NODE_BUILTINS: Final = frozenset(
+    {"assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants"}
+    | {"crypto", "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http"}
+    | {"http2", "https", "inspector", "module", "net", "os", "path", "perf_hooks", "process"}
+    | {"punycode", "querystring", "readline", "repl", "stream", "string_decoder", "sys"}
+    | {"timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi"}
+    | {"worker_threads", "zlib", "test", "sqlite"}
+)
+
+
+@dataclass(frozen=True)
+class _Entries:
+    """What a name loads from the repository's packages: every file it may load (`files`),
+    and the entries a tool takes that are not in the tree (`missing`), which block."""
+
+    files: frozenset[str] = frozenset()
+    missing: tuple[str, ...] = ()
+
+    def __or__(self, other: _Entries) -> _Entries:
+        return _Entries(self.files | other.files, self.missing + other.missing)
+
+
+@dataclass(frozen=True)
+class _Packages:
+    """The repository's own packages (P2-15f): a workspace install links each into
+    `node_modules`, so a bare name loads its code. Every `package.json` with a `name` outside
+    installed packages and fixture directories counts; two with one name both do. `by_dir`
+    holds every manifest, for `#name` imports, which resolve through the nearest one."""
+
+    by_name: Mapping[str, tuple[tuple[str, Mapping[str, Any]], ...]]  # (directory, manifest)
+    by_dir: Mapping[str, Mapping[str, Any]]
+
+    @staticmethod
+    def read(tree: TreeReader, paths: frozenset[str]) -> _Packages:
+        by_name: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+        by_dir: dict[str, Mapping[str, Any]] = {}
+        manifests = [
+            p
+            for p in sorted(paths)
+            if posixpath.basename(p) == "package.json" and not _skipped(p) and not _is_fixture(p)
+        ]
+        for path in manifests[:MAX_CONFIG_FILES]:  # past it the walk blocks (too many)
+            source = tree.read_text(path)
+            try:
+                data = json.loads(source) if source is not None else None
+            except (ValueError, RecursionError):
+                continue  # the walk reports it unreadable
+            if isinstance(data, dict):
+                by_dir[posixpath.dirname(path)] = data
+                if isinstance(data.get("name"), str):
+                    by_name.setdefault(data["name"], []).append((posixpath.dirname(path), data))
+        return _Packages({n: tuple(e) for n, e in by_name.items()}, by_dir)
+
+    def named(self, spec: str, paths: frozenset[str], *, as_path: bool = False) -> _Entries | None:
+        """What a bare name (or with `as_path`, a path through `node_modules/<name>`) loads
+        from each repo package of that name; None when there is none."""
+        name = _package_of(spec)
+        found = self.by_name.get(name)
+        if not found:
+            return None
+        subpath = "." + spec[len(name) :]
+        out = _Entries()
+        for directory, data in found:
+            out |= _package_entries(directory, data, subpath, paths, as_path=as_path)
+        return out
+
+    def internal(self, importer: str, spec: str, paths: frozenset[str]) -> _Entries:
+        """What `#name` loads: the `imports` entry of the package holding `importer` (the
+        nearest manifest above it); a target is a path in that package or a package name."""
+        scope = next((d for d in _ancestors(posixpath.dirname(importer)) if d in self.by_dir), None)
+        data = self.by_dir.get(scope) if scope is not None else None
+        targets, matched = _map_targets(data.get("imports") if data else None, spec)
+        if scope is None or not matched:
+            return _Entries(missing=(spec,))  # node and jest fail on it
+        out = _Entries()
+        for target in targets:
+            if target.startswith("."):
+                out |= _entries_at(scope, [target], [], paths)
+            elif not target.startswith("#") and (repo := self.named(target, paths)) is not None:
+                out |= repo
+        return out
+
+
+def _package_entries(
+    directory: str, data: Mapping[str, Any], subpath: str, paths: frozenset[str], *, as_path: bool
+) -> _Entries:
+    """One package's files for `subpath`. The entries a tool takes decide a block: `exports`'
+    targets for the subpath under every condition when it has one (jest, vitest and mocha
+    take different conditions), else `main` (or the index file without one), else the
+    subpath's file; a path through `node_modules` reads the file or the directory's `main`,
+    never `exports`. `main`, `module` and `browser` are read too (vite may take `module`) but
+    never stand in for a missing entry."""
+    main = data.get("main")
+    legacy = [main if isinstance(main, str) else "index"] if subpath == "." else [subpath]
+    targets, matched = ([], False) if as_path else _map_targets(data.get("exports"), subpath)
+    taken = targets if matched else legacy
+    extra = [v for k in ("main", "module", "browser") if isinstance(v := data.get(k), str)]
+    extra = extra if subpath == "." else []
+    return _entries_at(directory, taken, extra, paths)
+
+
+def _entries_at(
+    directory: str, taken: list[str], extra: list[str], paths: frozenset[str]
+) -> _Entries:
+    files: set[str] = set()
+    missing: list[str] = []
+    for name in taken:
+        target = _inside(posixpath.join(directory, name) if directory else name)
+        exact = (
+            _existing(target, paths, ts_sources=False)
+            if target and not _is_package_path(target)
+            else []
+        )
+        files.update(exact)
+        if not exact:
+            missing.append(name)
+    for name in extra:
+        target = _inside(posixpath.join(directory, name) if directory else name)
+        if target and not _is_package_path(target):
+            files.update(_existing(target, paths))
+    return _Entries(frozenset(files), tuple(missing))
+
+
+def _map_targets(field_value: Any, subpath: str) -> tuple[list[str], bool]:
+    """Every target an `exports` (or `imports`) field gives `subpath`, whatever the
+    conditions, and whether it has an entry for it: a string or list for the package itself, a
+    map of subpaths (exact, or a `*` pattern), or a map of conditions (nested). `null` exports
+    nothing; `types` names no code."""
+    value = field_value
+    if isinstance(value, dict) and any(isinstance(k, str) and k[:1] in ".#" for k in value):
+        if subpath in value:
+            return _conditions(value[subpath]), True
+        out: list[str] = []
+        matched = False
+        for key, item in value.items():
+            head, star, tail = str(key).partition("*")
+            hit = star and subpath.startswith(head) and subpath.endswith(tail)
+            if hit and len(subpath) >= len(head) + len(tail):
+                middle = subpath[len(head) : len(subpath) - len(tail)]
+                out.extend(t.replace("*", middle) for t in _conditions(item))
+                matched = True
+        return out, matched
+    if value is None or subpath != ".":
+        return [], False
+    return _conditions(value), True
+
+
+def _conditions(value: Any, depth: int = 0) -> list[str]:
+    if depth > MAX_DEPTH:
+        raise _TooMuchError(f"an `exports` map nested past {MAX_DEPTH}")
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [t for item in value for t in _conditions(item, depth + 1)]
+    if isinstance(value, dict):
+        return [
+            t for key, item in value.items() if key != "types" for t in _conditions(item, depth + 1)
+        ]
+    return []  # null: not exported
+
+
+def _package_specs(key: str, text: str) -> list[str]:
+    """The package names a bare option value may load: a jest preset is `<name>/jest-preset`;
+    jest tries `jest-environment-<name>`, `jest-runner-<name>` and `jest-sequencer-<name>`
+    before the name (jest-resolve's `resolveWithPrefix`); vitest loads
+    `vitest-environment-<name>` (or else a root file)."""
+    kind = key.lstrip("-@")
+    if kind == PRESET_KEY:
+        return [f"{text}/jest-preset"]
+    if kind in ("testEnvironment", "jest-environment"):
+        return [f"jest-environment-{text}", text]
+    if kind == "runner":
+        return [f"jest-runner-{text}", text]
+    if kind == "testSequencer":
+        return [f"jest-sequencer-{text}", text]
+    if kind in ("environment", "vitest-environment"):
+        return [f"vitest-environment-{text}"]
+    return [text]
+
+
+def _repo_package(
+    config: str,
+    key: str,
+    text: str,
+    packages: _Packages,
+    paths: frozenset[str],
+    *,
+    as_path: bool = False,
+) -> _Resolved | None:
+    """The repo-package files a bare name loads (`_package_specs`; `#name` through the
+    importer's `imports`), or None when it names no package of this repository (node's own
+    modules never do). An entry a tool takes that is not in the tree blocks: it is built, so
+    what it loads cannot be read."""
+    if text.startswith("node:") or _package_of(text) in _NODE_BUILTINS:
+        return None
+    try:
+        if text.startswith("#") and not as_path:
+            found: list[_Entries] = [packages.internal(config, text, paths)]
+        else:
+            specs = [text] if as_path else _package_specs(key, text)
+            found = [
+                e for s in specs if (e := packages.named(s, paths, as_path=as_path)) is not None
+            ]
+    except _TooMuchError:
+        found, why = [_Entries(missing=(text,))], "an `exports` map nested too deep to read"
+    else:
+        why = ""
+    if not found:
+        return None
+    entries = _Entries()
+    for item in found:
+        entries |= item
+    files = tuple(sorted(entries.files))
+    if not entries.missing:
+        return _Resolved(files)
+    why = why or f"{entries.missing[0]!r} not in the tree (a build output?)"
+    message = (
+        f"{config}: {key} names {text!r}, code of this repository with {why}; what it "
+        "loads is not classified"
+    )
+    return _Resolved(files, _warning(ScanIssue.WORKSPACE_IMPORT, config, message, key))
+
+
+def _linked(target: str) -> str | None:
+    """The package name and path a tree path through `node_modules` names, when it does:
+    `node_modules/@org/a/lib/x.js` -> `@org/a/lib/x.js`."""
+    parts = target.split("/")
+    if "node_modules" not in parts:
+        return None
+    rest = parts[len(parts) - parts[::-1].index("node_modules") :]
+    return "/".join(rest) if rest else None
 
 
 def _code_projects(evaluator: _Evaluator, node: Node, depth: int = 0) -> list[_Value]:
@@ -1867,7 +2109,7 @@ def _from_code(
                 key_node = left
                 right = node.child_by_field_name("right")
                 values = [right] if right is not None else []
-        elif node.type == "import_statement":
+        elif node.type in ("import_statement", "export_statement"):  # `export ... from 'x'` too
             spec = _imported(node)
             if follow_imports and spec is not None:
                 _follow_import(found, [_Name(spec)])
@@ -1969,19 +2211,21 @@ def _inside(path: str) -> str | None:
     return "" if normal == "." else normal
 
 
-def _existing(candidate: str, paths: frozenset[str], *, preset: bool = False) -> list[str]:
-    """What node would load for `candidate`: the file, the file plus an extension, or the
-    directory's index file (for a jest preset, also the directory's `jest-preset` file)."""
+def _existing(
+    candidate: str, paths: frozenset[str], *, preset: bool = False, ts_sources: bool = True
+) -> list[str]:
+    """What node, jest or vitest may load for `candidate`: the file, the file plus an
+    extension, or the directory's index file (for a jest preset, also the directory's
+    `jest-preset` file), and with `ts_sources` the TypeScript source of an emitted name. Every
+    match counts: the tools try extensions in different orders (jest a preset's `.json`
+    first, a module's `.mjs` before `.ts`)."""
     stems = [candidate, f"{candidate}/index"]
     if preset:
         stems.append(f"{candidate}/jest-preset")
     options = [candidate, *(stem + e for stem in stems for e in EXTENSIONS)]
     stem, ext = posixpath.splitext(candidate)
-    options.extend(stem + e for e in _TS_SOURCES.get(ext, ()))
-    for option in options:
-        if option in paths:
-            return [option]
-    return []
+    options.extend(stem + e for e in _TS_SOURCES.get(ext, ()) if ts_sources)
+    return [option for option in dict.fromkeys(options) if option in paths]
 
 
 @dataclass(frozen=True)
@@ -2009,11 +2253,13 @@ def _resolve(
     paths: frozenset[str],
     *,
     anywhere: bool = False,
+    packages: _Packages | None = None,
 ) -> _Resolved:
     """The tree files one value of one option names. With `anywhere` (a preset, or a module a
     config loads), a `<rootDir>` or `./` option value is also looked up under every directory:
     jest resolves both from the root of whichever project uses the preset. A `require`/`import`
-    is not: node resolves it next to the file."""
+    is not: node resolves it next to the file. A bare name is also looked up among `packages`,
+    the repository's own (`_repo_package`); every match counts."""
     here = posixpath.dirname(config)
     if isinstance(value, _Unread):
         return _Resolved(
@@ -2036,14 +2282,27 @@ def _resolve(
         is_path = text.startswith(("./", "../", "/"))
     outside = rest.startswith("/")
     found: list[str] = []
+    linked: list[str] = []  # paths through `node_modules` that may be a linked repo package
     for base in [] if outside else dict.fromkeys(bases):
         target = _inside(posixpath.join(base, rest) if base else rest)
         if target is None:
             outside = True
         elif target:
             found.extend(_existing(target, paths, preset=key == PRESET_KEY))
+            if (spec := _linked(target)) is not None:
+                linked.append(spec)
     if anywhere and key != "import" and not outside and text.startswith(("<rootDir>", "./")):
         found.extend(_anywhere(rest, paths))  # every project using it, not only the nearest
+    repos: list[_Resolved | None] = []
+    if packages is not None:
+        if not is_path:
+            repos.append(_repo_package(config, key, text, packages, paths))
+        repos += [_repo_package(config, key, s, packages, paths, as_path=True) for s in linked]
+    for repo in repos:
+        if repo is not None:
+            found.extend(repo.files)
+            if repo.warning is not None:
+                return _Resolved(tuple(sorted(set(found))), repo.warning)
     if found:
         return _Resolved(tuple(sorted(set(found))))
     if outside:
@@ -2208,11 +2467,17 @@ def _spec_files(
 
 
 def _mocha_resolve(
-    config: str, key: str, value: _Value, cwds: list[str], paths: frozenset[str]
+    config: str,
+    key: str,
+    value: _Value,
+    cwds: list[str],
+    paths: frozenset[str],
+    packages: _Packages,
 ) -> _Resolved:
     """The files one mocha option value names, from each directory mocha may run in (`cwds`):
     a spec's test files, a `node-option` loader's module, a `file`, a module `require`d, a
-    `ui` or `reporter` path. A package name names nothing."""
+    `ui` or `reporter` path. A package name names nothing unless it is this repository's
+    (`_repo_package`)."""
     kind = key.lstrip("-")
     if isinstance(value, _Here) and kind == "spec":  # `path.join(__dirname, 'test/*.js')`
         return _spec_files(config, key, value.text.strip(), [posixpath.dirname(config)], paths)
@@ -2227,7 +2492,7 @@ def _mocha_resolve(
             value = _Name(module)
         elif kind in _MOCHA_FILE_KEYS and not text.startswith((".", "/")):
             value = _Name(f"./{text}")  # always a path, from the run directory
-    return _resolve(config, key, value, cwds, paths)
+    return _resolve(config, key, value, cwds, paths, packages=packages)
 
 
 def _mocha_items(key: str, value: _Value) -> list[_Value]:
@@ -2299,6 +2564,7 @@ class _MochaRead:
     values: list[tuple[str, _Value]] = field(default_factory=list)
     imports: list[_Value] = field(default_factory=list)
     warnings: list[ScanWarning] = field(default_factory=list)
+    packages: list[str] = field(default_factory=list)  # modules imported by package name
 
 
 def _read_mocha(
@@ -2322,7 +2588,7 @@ def _read_mocha(
                     data = data.get("mocha") if isinstance(data, dict) else None
             elif lower.endswith((".yml", ".yaml")):
                 data = yaml.safe_load(source)
-            elif lower.endswith((".js", ".cjs")):
+            elif lower.endswith(tuple(_CODE_EXTENSIONS)):  # a module a config loads
                 return _mocha_code(source, path, paths)
             else:
                 data = json.loads(_strip_json_comments(source))
@@ -2338,7 +2604,8 @@ def _read_mocha(
 def _mocha_code(source: str, path: str, paths: frozenset[str]) -> _MochaRead:
     """A `.mocharc.js` (or a module it imports): its options, read like a jest config's, and
     its relative imports, which may hold the options it spreads in (`...require('./base')`).
-    A computed import name that may be a repo path blocks; a package name is P2-15f's."""
+    A computed import name that may be a repo path blocks; a package name is kept for
+    `_scan_mocha` to look up among the repository's packages."""
     found = _Found()
     try:
         _from_code(source, path, found, follow_imports=True, mocha=True)
@@ -2355,6 +2622,7 @@ def _mocha_code(source: str, path: str, paths: frozenset[str]) -> _MochaRead:
         )
         for name in sorted(set(found.mentions))
     ]
+    here = posixpath.dirname(path)
     warnings.extend(
         _warning(
             ScanIssue.UNREAD_VALUE,
@@ -2364,9 +2632,10 @@ def _mocha_code(source: str, path: str, paths: frozenset[str]) -> _MochaRead:
             "import",
         )
         for module in found.computed
-        if _may_be_repo_path(module, posixpath.dirname(path), paths)
+        if _may_be_repo_path(module, here, paths)
     )
-    return _MochaRead(found.values, [v for _, v in found.follows], warnings)
+    named = [*found.bare, *(m for m in found.computed if not _may_be_repo_path(m, here, paths))]
+    return _MochaRead(found.values, [v for _, v in found.follows], warnings, named)
 
 
 def _scan_mocha(
@@ -2374,6 +2643,7 @@ def _scan_mocha(
     paths: frozenset[str],
     named: Mapping[tuple[str, _MochaHow], set[str]],
     sections: Mapping[str, Any],
+    packages: _Packages,
 ) -> tuple[set[str], set[str], list[ScanWarning]]:
     """What mocha loads as test code: (files, config files, warnings). mocha finds a
     `.mocharc.*` by walking up from the directory it runs in, so one found by name is read
@@ -2381,7 +2651,8 @@ def _scan_mocha(
     `--package`) for that script's package; a package.json's `mocha` key for its package.
     mocha resolves every name from the directory it runs in. `extends` (yargs) is followed
     when it looks like a JSON path: a base read with the same directories, plus its own for a
-    nested `extends`."""
+    nested `extends`; any other `extends` is required as a package, so a repository package's
+    entry is read as a mocha config, as are repository packages a `.mocharc.js` imports."""
     package_dirs = [
         posixpath.dirname(p)
         for p in paths
@@ -2414,14 +2685,23 @@ def _scan_mocha(
         read += 1
         found = _read_mocha(tree, paths, path, how, sections.get(path))
         warnings.extend(found.warnings)
-        if found.imports and hops >= MAX_HOPS:
+        repo_imports = [  # resolved now, used within the hop limit
+            r
+            for spec in found.packages
+            if (r := _repo_package(path, "import", spec, packages, paths)) is not None
+        ]
+        if (found.imports or repo_imports) and hops >= MAX_HOPS:
+            loaded = len(found.imports) + len(repo_imports)
             message = (
-                f"{path}: imports more modules ({len(found.imports)}) more than {MAX_HOPS} steps "
+                f"{path}: imports more modules ({loaded}) more than {MAX_HOPS} steps "
                 "from a mocha config; they were not read"
             )
             warnings.append(_warning(ScanIssue.TOO_FAR, path, message))
-        for module in found.imports if hops < MAX_HOPS else ():  # node: from the file's directory
-            result = _resolve(path, "import", module, [], paths)
+        modules = [  # node resolves a relative import from the file's directory
+            _resolve(path, "import", module, [], paths)
+            for module in (found.imports if hops < MAX_HOPS else [])
+        ]
+        for result in [*modules, *repo_imports] if hops < MAX_HOPS else []:
             if result.warning is not None:
                 warnings.append(result.warning)
             for target in result.files:
@@ -2433,24 +2713,31 @@ def _scan_mocha(
         for key, value in found.values:
             if key != "extends":
                 for part in _mocha_items(key, value):
-                    result = _mocha_resolve(path, key, part, bases, paths)
+                    result = _mocha_resolve(path, key, part, bases, paths, packages)
                     files.update(result.files)
                     if result.warning is not None:
                         warnings.append(result.warning)
                 continue
+            read_as: _MochaHow = "json"
             if isinstance(value, _Name):
                 text = value.text.strip()
-                if not _EXTENDS_PATH.search(text):
-                    continue  # a package: P2-15f reads repo packages
-                value = _Name(text if text.startswith((".", "/")) else f"./{text}")
-            result = _resolve(path, key, value, bases, paths)
+                if not _EXTENDS_PATH.search(text):  # yargs requires it as a package
+                    repo = _repo_package(path, key, text, packages, paths)
+                    if repo is None:
+                        continue  # another package's: not repo code
+                    result, read_as = repo, "rc"  # a module: read by its extension
+                else:
+                    value = _Name(text if text.startswith((".", "/")) else f"./{text}")
+                    result = _resolve(path, key, value, bases, paths)
+            else:
+                result = _resolve(path, key, value, bases, paths)
             if result.warning is not None:
                 warnings.append(result.warning)
             for target in result.files:
                 configs.add(target)
-                if (target, "json", frozenset(cwds)) not in seen:
-                    seen.add((target, "json", frozenset(cwds)))
-                    queue.append(((target, "json"), cwds, hops))
+                if (target, read_as, frozenset(cwds)) not in seen:
+                    seen.add((target, read_as, frozenset(cwds)))
+                    queue.append(((target, read_as), cwds, hops))
     return files, configs, list(dict.fromkeys(warnings))
 
 
@@ -2458,7 +2745,7 @@ def _scan_mocha(
 
 
 def _docblock_environments(
-    tree: TreeReader, paths: frozenset[str]
+    tree: TreeReader, paths: frozenset[str], packages: _Packages
 ) -> tuple[set[str], list[ScanWarning]]:
     """The environments test files name. jest reads `@jest-environment` in the block comment
     that opens the file and resolves a path from the project root, which is one of the
@@ -2490,15 +2777,21 @@ def _docblock_environments(
         ancestors = _ancestors(posixpath.dirname(test))
         for name, value in _jest_pragmas(source):
             if name == "jest-environment" and value:  # jest ignores an empty one
-                result = _resolve(test, "@jest-environment", _Name(value), ancestors, paths)
+                result = _resolve(
+                    test, "@jest-environment", _Name(value), ancestors, paths, packages=packages
+                )
                 files.update(result.files)
                 if result.warning is not None:
                     warnings.append(result.warning)
         vitest = _VITEST_ENVIRONMENT.search(source)
         if vitest is not None and vitest[1] not in VITEST_ENVIRONMENTS:
-            files.update(
-                _resolve(test, "@vitest-environment", _Name(vitest[1]), ancestors, paths).files
+            environment = _Name(vitest[1])
+            result = _resolve(
+                test, "@vitest-environment", environment, ancestors, paths, packages=packages
             )
+            files.update(result.files)  # a name nothing matches is another package
+            if result.warning is not None:
+                warnings.append(result.warning)
     return files, warnings
 
 
@@ -2563,8 +2856,6 @@ def _read_config(
                     f"{config}: not valid JSON; what it loads is not classified",
                 )
             if posixpath.basename(config).lower() == "package.json":
-                if isinstance(data, dict) and isinstance(data.get("name"), str):
-                    found.package_name = data["name"]
                 if isinstance(data, dict):
                     _script_config_args(data.get("scripts"), found)
                     found.mocha_section = data.get("mocha")
@@ -2610,8 +2901,7 @@ def setup_files(tree: TreeReader) -> SetupScan:
     warnings: list[ScanWarning] = []
     files: set[str] = set()
     configs: set[str] = set()
-    package_names: set[str] = set()
-    bare: dict[str, list[str]] = {}
+    packages = _Packages.read(tree, paths)
     edges: list[tuple[str, str]] = []  # (config, module it follows)
     named_targets: set[str] = set()  # configs a script or a project names: read in full
     module_targets: set[str] = set()  # modules a config loads (preset, import): preset-like
@@ -2655,17 +2945,8 @@ def setup_files(tree: TreeReader) -> SetupScan:
             warnings.append(problem)
         if found is None:
             continue
-        if found.package_name is not None:
-            package_names.add(found.package_name)
         if found.mocha_section is not None:
             mocha_sections[config] = found.mocha_section
-        presets = [  # a preset named like a package is loaded like one
-            v.text
-            for k, v in found.follows
-            if k == PRESET_KEY
-            and isinstance(v, _Name)
-            and not v.text.strip().startswith((".", "/", "<rootDir>"))
-        ]
         computed_packages: list[str] = []
         for module in found.computed:
             if _may_be_repo_path(module, posixpath.dirname(config), paths):
@@ -2680,8 +2961,12 @@ def setup_files(tree: TreeReader) -> SetupScan:
                 )
             else:
                 computed_packages.append(module)
-        if found.bare or presets or computed_packages:
-            bare[config] = [*found.bare, *presets, *computed_packages]
+        #: packages imported by name that are this repository's: read like relative imports
+        repo_imports = [  # resolved now, used within the hop limit
+            r
+            for spec in [*found.bare, *computed_packages]
+            if (r := _repo_package(config, "import", spec, packages, paths)) is not None
+        ]
         here = posixpath.dirname(config)
         roots: list[str] = []
         for root in found.roots:
@@ -2715,12 +3000,13 @@ def setup_files(tree: TreeReader) -> SetupScan:
                 )
             )
         pending.extend((config, key, value, roots) for key, value in found.values)
-        if hops >= MAX_HOPS and found.follows:
+        if hops >= MAX_HOPS and (found.follows or repo_imports):
+            loaded = len(found.follows) + len(repo_imports)
             warnings.append(
                 _warning(
                     ScanIssue.TOO_FAR,
                     config,
-                    f"{config}: loads more config modules ({len(found.follows)}) more than "
+                    f"{config}: loads more config modules ({loaded}) more than "
                     f"{MAX_HOPS} steps from a config found by name; they were not read",
                 )
             )
@@ -2752,11 +3038,11 @@ def setup_files(tree: TreeReader) -> SetupScan:
             setup_value: _Value = _Unread((raw or flag)[:60]) if dynamic else _Name(raw or "")
             if flag_runner == "mocha":
                 results = [
-                    _mocha_resolve(config, flag, item, [here], paths)
+                    _mocha_resolve(config, flag, item, [here], paths, packages)
                     for item in _mocha_items(flag, setup_value)
                 ]
             else:
-                results = [_resolve(config, flag, setup_value, [], paths)]
+                results = [_resolve(config, flag, setup_value, [], paths, packages=packages)]
             for result in results:
                 files.update(result.files)
                 if result.warning is not None:
@@ -2786,8 +3072,13 @@ def setup_files(tree: TreeReader) -> SetupScan:
                 if target not in seen:
                     seen.add(target)
                     queue.append((target, 0))
-        for key, value in found.follows if hops < MAX_HOPS else ():
-            result = _resolve(config, key, value, roots, paths, anywhere=preset_like(config))
+        modules = [
+            _resolve(
+                config, key, value, roots, paths, anywhere=preset_like(config), packages=packages
+            )
+            for key, value in (found.follows if hops < MAX_HOPS else [])
+        ]
+        for result in [*modules, *repo_imports] if hops < MAX_HOPS else []:
             if result.warning is not None:
                 warnings.append(result.warning)
             for target in result.files:
@@ -2809,7 +3100,9 @@ def setup_files(tree: TreeReader) -> SetupScan:
         plain = value.text.strip() if isinstance(value, _Name) else None
         if key == VITEST_ENVIRONMENT_KEY and plain in VITEST_ENVIRONMENTS:
             continue  # vitest's own
-        result = _resolve(config, key, value, roots, paths, anywhere=preset_like(config))
+        result = _resolve(
+            config, key, value, roots, paths, anywhere=preset_like(config), packages=packages
+        )
         files.update(result.files)
         climbed = (
             _reporter_files(config, plain, paths)
@@ -2821,11 +3114,11 @@ def setup_files(tree: TreeReader) -> SetupScan:
             key in REPORTER_KEYS and (climbed or result.warning.kind == ScanIssue.MISSING)
         ):  # a coverage reporter jest cannot find fails quietly: it loads nothing
             warnings.append(result.warning)
-    environments, environment_warnings = _docblock_environments(tree, paths)
+    environments, environment_warnings = _docblock_environments(tree, paths, packages)
     files.update(environments)
     warnings.extend(environment_warnings)
     mocha_files, mocha_configs, mocha_warnings = _scan_mocha(
-        tree, paths, mocha_named, mocha_sections
+        tree, paths, mocha_named, mocha_sections, packages
     )
     files.update(mocha_files)
     configs.update(mocha_configs)
@@ -2840,19 +3133,11 @@ def setup_files(tree: TreeReader) -> SetupScan:
             if not runners[parent] <= runners[child]:
                 runners[child] |= runners[parent]
                 changed = True
-    importers: set[str] = set()
-    for config, specs in sorted(bare.items()):
-        local = sorted({_package_of(x) for x in specs} & package_names)
-        if local:
-            importers.add(config)
-            warnings.append(
-                _warning(
-                    ScanIssue.WORKSPACE_IMPORT,
-                    config,
-                    f"{config}: imports {', '.join(local)}, a package of this repository, by "
-                    "name; it is not read, and jest's resolved config cannot stand in for it",
-                )
-            )
+    importers = {  # a fixture's findings do not block, so they do not refuse the waiver
+        w.path
+        for w in [*warnings, *mocha_warnings]
+        if w.kind == ScanIssue.WORKSPACE_IMPORT and w.blocking
+    }
 
     def runner_of(path: str) -> str | None:
         found = runners.get(path, set())

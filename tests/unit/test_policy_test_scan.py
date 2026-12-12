@@ -1103,6 +1103,20 @@ def test_a_conditional_with_an_unreadable_branch_blocks() -> None:
 
 
 @pytest.mark.parametrize(
+    "text",
+    ["export { default } from './base.mjs';", "export * from './base.mjs';"],
+)
+def test_a_config_re_exporting_a_module_follows_it(text: str) -> None:
+    tree = {
+        "jest.config.mjs": text,
+        "base.mjs": "export default { setupFiles: ['./s.js'] };",
+        "s.js": "",
+    }
+    found = full(tree)
+    assert (found.configs, found.files) == ({"base.mjs"}, {"s.js"})
+
+
+@pytest.mark.parametrize(
     ("spec", "local"),
     [
         ("@org/base", True),
@@ -1114,7 +1128,10 @@ def test_a_conditional_with_an_unreadable_branch_blocks() -> None:
         ("node:path", False),
     ],
 )
-def test_a_config_importing_a_package_of_this_repo_is_recorded(spec: str, local: bool) -> None:
+def test_a_config_importing_a_package_of_this_repo_with_no_entry_blocks(
+    spec: str, local: bool
+) -> None:
+    # the packages hold no code in the tree (a build output): what they load cannot be read
     found = full(
         {
             "packages/a/package.json": json.dumps({"name": "@org/base"}),
@@ -1124,7 +1141,7 @@ def test_a_config_importing_a_package_of_this_repo_is_recorded(spec: str, local:
     )
     assert found.workspace_imports == ({"jest.config.js"} if local else frozenset())
     assert [(w.kind, w.blocking) for w in found.warnings] == (
-        [(ScanIssue.WORKSPACE_IMPORT, False)] if local else []
+        [(ScanIssue.WORKSPACE_IMPORT, True)] if local else []
     )
 
 
