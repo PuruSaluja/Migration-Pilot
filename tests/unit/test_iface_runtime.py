@@ -36,8 +36,8 @@ from mpilot.core.types import (
 from mpilot.testing.doubles import EchoRuntime, InMemoryToolHost, TurnLimitGuard
 from mpilot.tools.base import ToolContext
 
-OPUS = "claude-opus-5-5"
-SONNET = "claude-sonnet-5-5"
+OPUS = "claude-opus-5-6"
+SONNET = "claude-sonnet-5-6"
 SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {

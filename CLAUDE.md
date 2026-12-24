@@ -28,7 +28,7 @@ Phase 0 plan → 1 foundations + interfaces → 2 sandbox/detect/baseline → 3 
 
 ## Models and quality
 - Quality over speed. Never cut corners to save tokens or time.
-- Only Opus 5.5 and Sonnet 5.5. Never Haiku, in code or config. Effort is only ever `high` or `medium`.
+- Only Opus 5.6 and Sonnet 5.6. Never Haiku, in code or config. Effort is only ever `high` or `medium`.
 - Each task is tagged using the rubric in SPEC §16.1: [OPUS] = Opus, high · [SONNET] = Sonnet, high · [SONNET-MED] = Sonnet, medium (logic-free tasks only). Run the session on the model and effort the tag names. If you're on the wrong one, say so at the start.
 - Opus always runs at high effort. Never lower effort to save usage.
 - Escalate a [SONNET-MED] task to [SONNET] after one red session or as soon as it needs program logic. Escalate a [SONNET] task to [OPUS] after two red Sonnet sessions or when it needs a design decision. Log every escalation in PROGRESS.md.

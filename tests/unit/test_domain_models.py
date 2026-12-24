@@ -121,7 +121,7 @@ def _llm_call(**over: Any) -> d.LLMCall:
         "step_id": StepId("step-1"),
         "attempt_id": AttemptId("att-1"),
         "runtime": "fake",
-        "model": "claude-sonnet-5-5",
+        "model": "claude-sonnet-5-6",
         "tier": Tier.SONNET,
         "effort": Effort.MEDIUM,
         "routing_decision_id": RoutingDecisionId("rd-1"),
@@ -615,7 +615,7 @@ def test_invalid_tier_or_effort_is_rejected(
 
 def test_opus_at_medium_is_rejected() -> None:
     with pytest.raises(ValidationError, match="Opus never runs at medium"):
-        _llm_call(tier=Tier.OPUS, effort=Effort.MEDIUM, model="claude-opus-5-5")
+        _llm_call(tier=Tier.OPUS, effort=Effort.MEDIUM, model="claude-opus-5-6")
     with pytest.raises(ValidationError, match="Opus never runs at medium"):
         _routing(tier=Tier.OPUS, effort=Effort.MEDIUM, effort_escalated_from=None)
 

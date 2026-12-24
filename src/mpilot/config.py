@@ -212,8 +212,8 @@ class SupplyChainSettings(_Section):
 class ModelSettings(_Section):
     """Tier to model ID (B7). Re-verified in P4-01."""
 
-    opus: str = "claude-opus-5-5"
-    sonnet: str = "claude-sonnet-5-5"
+    opus: str = "claude-opus-5-6"
+    sonnet: str = "claude-sonnet-5-6"
 
     @model_validator(mode="after")
     def _nfr_12(self) -> ModelSettings:
@@ -336,7 +336,7 @@ class Config(_Section):
     def sdk_model_env(self) -> dict[str, str]:
         """The `ANTHROPIC_*` variables for the Agent SDK subprocess (§8.1 item 9): every model
         setting the SDK exposes pinned to the configured model of its tier, the background
-        ("haiku") model to Sonnet 5.5. Nothing else; there is no user override. P4-01
+        ("haiku") model to Sonnet 5.6. Nothing else; there is no user override. P4-01
         re-verifies the variable names."""
         env = sdk_model_pins(self.models.opus, self.models.sonnet)
         problems = anthropic_env_problems(env, opus=self.models.opus, sonnet=self.models.sonnet)

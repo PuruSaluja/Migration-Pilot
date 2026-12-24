@@ -13,8 +13,8 @@ from mpilot.core.errors import ConfigError
 from mpilot.core.types import Effort, EffortPolicy, Role, RoutingPolicy, Tier
 from mpilot.model_policy import anthropic_env_problems
 
-SONNET = "claude-sonnet-5-5"
-OPUS = "claude-opus-5-5"
+SONNET = "claude-sonnet-5-6"
+OPUS = "claude-opus-5-6"
 
 
 def _toml(tmp_path: Path, text: str) -> Path:

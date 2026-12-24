@@ -1,6 +1,6 @@
 """NFR-12 rules as pure functions (SPEC §8.2 "The config MUST reject", §8.4, §8.1 items 8-9).
 
-- Only Opus 5.5 and Sonnet 5.5. A model ID containing "haiku" (any case) is never valid,
+- Only Opus 5.6 and Sonnet 5.6. A model ID containing "haiku" (any case) is never valid,
   in a model field or in the value of any `ANTHROPIC_*` variable.
 - Effort is `medium` or `high` (the `Effort` enum makes anything else unrepresentable).
 - Opus always runs at `high`. `medium` is only for the clearly mechanical Sonnet cases:

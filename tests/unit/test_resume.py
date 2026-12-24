@@ -68,7 +68,7 @@ NOW = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
 STEP = StepId("step-1")
 ATT = AttemptId("att-1")
 SCOPE = sticky_scope(STEP, RunStatus.REPAIR_LOOP)
-OPUS_ID = "claude-opus-5-5"
+OPUS_ID = "claude-opus-5-6"
 
 
 def arun[T](coro: Any) -> T:

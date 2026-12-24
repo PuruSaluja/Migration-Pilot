@@ -22,8 +22,8 @@ from mpilot.core.types import (
 from mpilot.testing.doubles import InMemoryToolHost, StaticTool, TurnLimitGuard
 from mpilot.tools.base import ToolContext, ToolEffect, ToolSpec
 
-OPUS = "claude-opus-5-5"
-SONNET = "claude-sonnet-5-5"
+OPUS = "claude-opus-5-6"
+SONNET = "claude-sonnet-5-6"
 RUN = RunId("run-1")
 
 SCHEMA: dict[str, Any] = {

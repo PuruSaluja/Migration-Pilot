@@ -92,9 +92,9 @@ changelog_top_k_max = 8
 [supply_chain]              # §11.4
 min_release_age_days = 7
 
-[models]                    # tier -> model ID (B7). Opus 5.5 and Sonnet 5.5 only (NFR-12).
-opus = "claude-opus-5-5"
-sonnet = "claude-sonnet-5-5"
+[models]                    # tier -> model ID (B7). Opus 5.6 and Sonnet 5.6 only (NFR-12).
+opus = "claude-opus-5-6"
+sonnet = "claude-sonnet-5-6"
 
 [routing]                   # §8.4 Policies
 policy = "routed"           # routed | all_opus | all_sonnet (ablation only)
@@ -112,7 +112,7 @@ effort_policy = "routed"    # routed | all_high
 [runtime]
 kind = "agent_sdk"          # the only runtime in v1
 # There is deliberately no ANTHROPIC_* setting. The SDK gets only fixed model pins: every
-# model alias to the configured ID, and the background ("haiku") model to Sonnet 5.5
+# model alias to the configured ID, and the background ("haiku") model to Sonnet 5.6
 # (SPEC §8.1 items 8-9).
 
 [github]                    # §11.3 control 1
@@ -126,7 +126,7 @@ db_path = "runs/mpilot.db"
 # Prices stay empty until copied from the official pricing page, with a date (B7); the USD
 # column then shows "n/a". Never guess a price.
 #
-# [prices."claude-opus-5-5"]
+# [prices."claude-opus-5-6"]
 # input_per_mtok = 0.0
 # output_per_mtok = 0.0
 # cache_read_per_mtok = 0.0

@@ -74,8 +74,8 @@ SPEC_DEFAULTS: dict[str, Any] = {
     "tools.changelog_top_k_max": 8,
     "supply_chain.min_release_age_days": 7,
     # B7, §8.4
-    "models.opus": "claude-opus-5-5",
-    "models.sonnet": "claude-sonnet-5-5",
+    "models.opus": "claude-opus-5-6",
+    "models.sonnet": "claude-sonnet-5-6",
     "routing.policy": RoutingPolicy.ROUTED,
     "routing.effort_policy": EffortPolicy.ROUTED,
     "runtime.kind": "agent_sdk",
@@ -337,8 +337,8 @@ def test_token_file_path_comes_from_config(tmp_path: Path) -> None:
 
 
 def test_tier_to_model_id_and_to_budgets() -> None:
-    config = load_config(environ={"MPILOT_MODELS__SONNET": "claude-sonnet-5-5"})
-    assert (config.models.opus, config.models.sonnet) == ("claude-opus-5-5", "claude-sonnet-5-5")
+    config = load_config(environ={"MPILOT_MODELS__SONNET": "claude-sonnet-5-6"})
+    assert (config.models.opus, config.models.sonnet) == ("claude-opus-5-6", "claude-sonnet-5-6")
     budgets = config.to_budgets()
     assert (budgets.max_turns, budgets.max_tokens, budgets.minutes_cap) == (300, 8_000_000, 120)
     assert (budgets.max_attempts_run, budgets.max_attempts_step) == (40, 6)
@@ -346,7 +346,7 @@ def test_tier_to_model_id_and_to_budgets() -> None:
 
 def test_prices_need_source_and_date_and_a_configured_model(tmp_path: Path) -> None:
     good = """
-[prices."claude-opus-5-5"]
+[prices."claude-opus-5-6"]
 input_per_mtok = 1.0
 output_per_mtok = 2.0
 cache_read_per_mtok = 0.1
@@ -355,7 +355,7 @@ source_url = "https://example.test/pricing"
 as_of = 2026-11-20
 """
     config = load_config(config_file=_toml(tmp_path, good), environ={})
-    assert config.prices["claude-opus-5-5"].as_of == date(2026, 11, 20)
+    assert config.prices["claude-opus-5-6"].as_of == date(2026, 11, 20)
     with pytest.raises(ConfigError, match="as_of"):
         load_config(
             config_file=_toml(tmp_path, good.replace("as_of = 2026-11-20\n", "")), environ={}
@@ -369,7 +369,7 @@ as_of = 2026-11-20
         )
     with pytest.raises(ConfigError, match="not configured"):
         load_config(
-            config_file=_toml(tmp_path, good.replace("claude-opus-5-5", "claude-haiku-4-5")),
+            config_file=_toml(tmp_path, good.replace("claude-opus-5-6", "claude-haiku-4-5")),
             environ={},
         )
 
@@ -461,7 +461,7 @@ def test_config_hash_changes_with_prices(tmp_path: Path) -> None:
     priced = Config.model_validate(
         {
             "prices": {
-                "claude-opus-5-5": {
+                "claude-opus-5-6": {
                     "input_per_mtok": 1,
                     "output_per_mtok": 1,
                     "cache_read_per_mtok": 1,

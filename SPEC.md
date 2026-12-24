@@ -1,6 +1,6 @@
-# MigrationPilot: Specification v1.4
+# MigrationPilot: Specification v1.5
 
-**Owner:** Puru · **Status:** Final for implementation (v1.4) · **Date:** 2026-11-19
+**Owner:** Puru · **Status:** Final for implementation (v1.5) · **Date:** 2026-11-19
 **Optimization target:** best result quality. Time and token usage are reported, never optimized at the expense of quality.
 **One-liner:** An autonomous agent that upgrades a dependency across a repository, uses the project's own test suite as the judge, and opens a draft PR. It cannot cheat by weakening tests.
 
@@ -237,7 +237,7 @@ Each requirement lists acceptance criteria (AC). Automate the AC wherever feasib
 | NFR-9 Concurrency | Parallel bench sandboxes | 1 by default (Opus runs share one subscription limit); configurable |
 | NFR-10 Portability | Linux is the v1 host (development and benchmark). macOS is best-effort: runc instead of gVisor, and per-component `openat` with `O_NOFOLLOW` instead of `openat2` (§9.5), each with a recorded warning | n/a |
 | NFR-11 Zero cash cost | v1 runs with no paid services beyond the owner's Claude Pro subscription. No API key is used in v1, not even as a fallback (Q9) | n/a |
-| NFR-12 Models | Only Claude Opus 5.5 and Claude Sonnet 5.5. No Haiku anywhere: agent roles, baselines, ablations or tooling. Effort is `high` or `medium`, never anything else. Opus always runs at `high`; Sonnet runs at `medium` only for the clearly mechanical cases in §8.4. Every call's model and effort are chosen by the Model Router (§8.4) | n/a |
+| NFR-12 Models | Only Claude Opus 5.6 and Claude Sonnet 5.6. No Haiku anywhere: agent roles, baselines, ablations or tooling. Effort is `high` or `medium`, never anything else. Opus always runs at `high`; Sonnet runs at `medium` only for the clearly mechanical cases in §8.4. Every call's model and effort are chosen by the Model Router (§8.4) | n/a |
 
 ---
 
@@ -340,7 +340,7 @@ any → END:BUDGET_EXCEEDED | END:ERROR | END:CANCELLED ;  ESCALATED → END:ESC
 6. Record token usage from SDK result messages into `LLMCall`.
 7. Load no settings sources: no user or project settings, CLAUDE.md files, plugins, hooks, skills, SDK-native agents or external MCP servers. Use a temp `HOME` and config dir, pass an explicit `disallowed_tools` list covering every built-in, never use a bypass-permissions mode, and add a deny-by-default permission callback alongside the hook.
 8. Give the SDK subprocess a minimal environment from an explicit allowlist: the OAuth token, `PATH`, the temp paths and the model-pin variables of item 9. The GitHub token is never in it.
-9. Pin every model setting the SDK exposes: each model alias to the exact configured ID of its tier, and the background or "haiku" model to Sonnet 5.5. These pins are fixed in code; no configuration can override them or pass any other `ANTHROPIC_*` variable to the SDK. After each call, check the per-model usage the SDK reports; any model other than the routed one fails the call (`ForbiddenModelError`, NFR-12).
+9. Pin every model setting the SDK exposes: each model alias to the exact configured ID of its tier, and the background or "haiku" model to Sonnet 5.6. These pins are fixed in code; no configuration can override them or pass any other `ANTHROPIC_*` variable to the SDK. After each call, check the per-model usage the SDK reports; any model other than the routed one fails the call (`ForbiddenModelError`, NFR-12).
 10. Run every role call with extended thinking on (§8.3), and assert it.
 
 Every runtime start validates items 1–10 statically. `mpilot selftest` (Phase 4) adds a live check proving that a built-in tool call is refused.
@@ -353,7 +353,7 @@ Every runtime start validates items 1–10 statically. `mpilot selftest` (Phase 
 
 ### 8.2 Roles
 
-Every call's model and effort are chosen by the Model Router (§8.4). **Only Opus 5.5 and Sonnet 5.5. Haiku is never used. Opus always runs at high effort; medium effort is allowed only for the clearly mechanical Sonnet cases in §8.4.** The table shows each role's routing default; §8.4 has the full rules.
+Every call's model and effort are chosen by the Model Router (§8.4). **Only Opus 5.6 and Sonnet 5.6. Haiku is never used. Opus always runs at high effort; medium effort is allowed only for the clearly mechanical Sonnet cases in §8.4.** The table shows each role's routing default; §8.4 has the full rules.
 
 | Role | Does | Output | Tools | Tier [REC] | Effort [REC] |
 |---|---|---|---|---|---|
@@ -396,9 +396,9 @@ Every role call runs with extended thinking on, at the effort the Model Router c
 ### 8.4 Model routing [REC]
 
 Every model call goes through the **Model Router**, a pure, deterministic function `route(ctx, policy) -> RouteOutcome`, which the orchestrator wraps into a `RoutingDecision`. It picks a **tier** (model) and an **effort**, and only three combinations exist:
-- **`opus` / `high`** = Opus 5.5, high effort
-- **`sonnet` / `high`** = Sonnet 5.5, high effort
-- **`sonnet` / `medium`** = Sonnet 5.5, medium effort (only for the clearly mechanical cases under "Effort routing" below)
+- **`opus` / `high`** = Opus 5.6, high effort
+- **`sonnet` / `high`** = Sonnet 5.6, high effort
+- **`sonnet` / `medium`** = Sonnet 5.6, medium effort (only for the clearly mechanical cases under "Effort routing" below)
 
 Haiku is never a tier. Opus never runs at medium. No effort level other than `medium` or `high` is ever used.
 
@@ -481,7 +481,7 @@ Haiku is never a tier. Opus never runs at medium. No effort level other than `me
 ### 8.5 Explorer subagent [REC]
 
 Opus roles (Planner, Diagnoser, Editor, Critic) can call `explore(question, scope?)`.
-- The orchestrator runs the **Explorer** role in a fresh context: Sonnet 5.5 (unless pinned to Opus, §8.4 Pins), read-only tools only, ≤ 20 tool calls. It runs at medium effort by default and at high when the §8.4 effort rules say so (always high for the Critic).
+- The orchestrator runs the **Explorer** role in a fresh context: Sonnet 5.6 (unless pinned to Opus, §8.4 Pins), read-only tools only, ≤ 20 tool calls. It runs at medium effort by default and at high when the §8.4 effort rules say so (always high for the Critic).
 - It returns a ≤ 1,500-token answer with `path:line` citations.
 
 **Why:**
@@ -906,7 +906,7 @@ Any upstream PR is hand-reviewed, follows that project's contribution rules, and
 - effort policy: `routed` (default) vs `all_high`, with the model policy held fixed, which drives the §8.4 effort guard
 - no Explorer (roles read files directly)
 
-B2 and B3 always use `all_opus` (Opus 5.5, high). Baselines are never weaker in model strength than Full, so any win for Full comes from its design.
+B2 and B3 always use `all_opus` (Opus 5.6, high). Baselines are never weaker in model strength than Full, so any win for Full comes from its design.
 
 ### 14.7 Publishing honestly
 **Publish:**
@@ -936,7 +936,7 @@ Do not compare against vendors' marketing numbers.
 |---|---|---|
 | Language | Python 3.12, uv, ruff, mypy --strict | LLM/eval ecosystem, tree-sitter bindings |
 | CLI | Typer | Typed commands |
-| Agent runtime | `claude-agent-sdk` on Claude Pro subscription (default); `anthropic` SDK for `MessagesRuntime`. Opus 5.5 and Sonnet 5.5 only; Opus always high effort, Sonnet high or medium per the §8.4 router | Zero cash cost; best available quality |
+| Agent runtime | `claude-agent-sdk` on Claude Pro subscription (default); `anthropic` SDK for `MessagesRuntime`. Opus 5.6 and Sonnet 5.6 only; Opus always high effort, Sonnet high or medium per the §8.4 router | Zero cash cost; best available quality |
 | Sandbox | Docker SDK for Python + gVisor | Free, local, strong isolation |
 | API/UI | FastAPI + SSE; Jinja2 + HTMX + diff2html | Small surface |
 | DB | SQLite (WAL) + SQLAlchemy 2 + Alembic | Zero ops |
@@ -984,9 +984,9 @@ Not every task needs Opus, and not every Sonnet task needs high effort. Each tas
 
 | Tag | Model | Effort |
 |---|---|---|
-| [OPUS] | Opus 5.5 | high (always) |
-| [SONNET] | Sonnet 5.5 | high |
-| [SONNET-MED] | Sonnet 5.5 | medium |
+| [OPUS] | Opus 5.6 | high (always) |
+| [SONNET] | Sonnet 5.6 | high |
+| [SONNET-MED] | Sonnet 5.6 | medium |
 
 **[OPUS] when the task involves any of:**
 - architecture or interface design
@@ -1276,13 +1276,14 @@ Quality is the metric, not speed. With roughly two-thirds of tasks on Sonnet, ex
 | 2026-12-08 | v1.4 (P2-15g): §11.2 scripts are read past variables and wrappers, inside quoted commands and through chains of scripts; jest/vitest command-line setup options name setup files; a runner option the scan cannot place blocks (after `cd`, in another package, through turbo/lerna/nx, to several runners or to a test script with no runner word, after a runner named as another program's argument, past four levels, `--rootDir`/`--root`); a vite config's export built elsewhere blocks; `.push` onto `projects` is read and an unread use of `projects`/`workspace` blocks; in vite/vitest configs, `projects`/`workspace`/`extends` are a plugin's options only inside the `plugins` list and outside `test`; a `tsconfig*.json` named as a project is never read | The second P2-15c review found each of these silent: a flag reached the runner by a route the scan did not follow. Blocking is reserved for routes it cannot follow, so `eslint -c` and `nx test -c ci` stay silent; `eslint --plugin jest -c x` blocks, the price of blocking `xvfb-run jest -c x`. The plugin rule fixes a false block P2-15c introduced (vite-tsconfig-paths' `projects` read a tsconfig with comments as a config). Runner wrappers called directly stay unread: blocking every `-c` of an unknown program would stop most repos. Revised after spec review (3 regressions and 7 more silent routes found, all fixed): `yarn <binary>`, `pnpm exec <wrapper>`, `$(...)`/redirections/`#` mid-command, shell option clusters, `X run -- cmd`, quoted commands after a wrapper's option, chains into a script that moves, bun, concurrently `npm:`, `--preset`, more code-loading options; known jest wrappers read as jest and known other test tools no longer block; the plugin rule narrowed to call arguments, so `projects` through a constant is read again; more vite export forms checked. A second review (10 more silent routes, all fixed): the command splitter is now the scan's own, aware of quotes and substitutions; one function answers what a command reaches, for both reading a command and following a chain, so the two cannot disagree; a last net blocks any runner option no rule placed; the plugin rule narrowed again, to the `plugins` list, so `projects` through a helper call is read; vite re-exports, constants passed to other calls and a missing default export block; `bash -o pipefail -c`; colon scripts of other workspaces; `bun --bun`; `pnpm -r exec` blocks only when what it runs reaches a runner, a `cd` only when a runner or package manager follows. A third review (5 more silent routes, all fixed): `bash -eo pipefail -c`, a backslash-continued line, kebab-case runner options, `npx -w <workspace>` and `env -C <dir>`; its rarer cases and false blocks are split to P2-15h. A final review found two of those fixes incomplete, now fixed: `bash -oc pipefail`/`bash -c -o pipefail`, and a line join that ignored comments and escaped backslashes |
 | 2026-12-11 | v1.4 (P2-15e): §11.2 mocha's configs (`.mocharc.*`, package `mocha` keys, `--config`/`--package` targets, JSON `extends`, the relative modules a `.mocharc.js` imports) and its command line are read: `require`/`file`/`ui`/`reporter`/`node-option` loaders are setup files and `spec` names test files, resolved from every directory mocha may run in; jest's `@jest-environment` docblock is read from test files, from the project root; jest's `coverageReporters` are read and never block as missing | Each loads code into a test run, and mocha has no resolved config to fall back on. Checked with the real tools: mocha resolves names from its run directory, not the config's (a config in `conf/` naming `./setup.js` loads the root's), walks up to find its config, and follows `extends` only as a JSON path; jest resolves a docblock path from `rootDir`, not the test file; vitest's docblock takes only a name, which loads `vitest-environment-<name>` or else `<root>/<name>`; a relative or `<rootDir>` coverage reporter fails to load and jest still exits 0, unless it climbs out of istanbul-reports' `lib` directory. After spec review: node's `import`/`loader`/`experimental-loader` (config and command line), `_mocha`, comma lists, specs without an extension or built from `__dirname`, spec arguments passed through a package manager, jest-docblock's own parsing (byte-order mark, next-line value, `//` comment), vitest environment names and `test.environment`, and reporters climbing out of istanbul-reports are read; each was checked with the real tool. Missing targets block as elsewhere, except a spec (mocha only warns) and a coverage reporter (jest only prints). mocha's `-u` is left out of scripts so `npm test -- -u` (jest) does not block; a mocha script's `-u ./ui.js` is a recorded gap |
 | 2026-12-11 | v1.4 (P2-15f): §11.2 packages of this repository named by name are read: a config's bare import, a `preset` by name (`<name>/jest-preset`), setup values, mocha options and `extends`, environment docblocks and jest's/vitest's prefixed names resolve to the package's entry, and any entry a tool takes (`exports` targets under every condition for the subpath, else `main` or the index file, else the subpath's file) that is not in the tree blocks, with nothing else standing in for it; `#name` imports resolve through the nearest `imports`; paths through `node_modules/<repo package>` are read; node's own modules are never repo packages; the waiver refuses only while such a package is unread; every existing extension of a name counts; `export … from` is followed. The first P2-15f was split into P2-15f, P2-15i, P2-15j, P2-15k and P2-15l | A workspace install links repo packages into `node_modules`, so a bare name loads repo code the scan did not see; with jest's resolved config absent, a config built from `require('@org/jest-base')` or `preset: '@org/preset'` hid its setup files silently. Checked with the real tools: jest followed a config import, a preset by name and setup files by name (subpath through `exports`) and printed the repo paths; jest took `exports`' `require` condition, vitest `import`, mocha `require`; mocha followed `extends` and `require` by package name; jest tries `jest-environment-`/`jest-runner-`/`jest-sequencer-` before the name and a preset's `.json` before `.js`. A built package blocks, consistent with P2-15b's rule for generated files. After spec review: a stray index file, `module`/`browser`, another condition's target or a same-named package no longer hide a missing entry; `#name` imports, `node_modules/<repo package>` paths and ESM/TypeScript mocha config packages are read; node built-ins and fixture findings no longer block or refuse the waiver (each checked with the real tool) |
+| 2026-12-24 | v1.5 (owner decision): the two models are now **Claude Opus 5.6** (`claude-opus-5-6`) and **Claude Sonnet 5.6** (`claude-sonnet-5-6`), replacing Opus 5.5 and Sonnet 5.5 everywhere: NFR-12, §8.1 item 9 (the background "haiku" pin now points at Sonnet 5.6), §8.2, §8.4 tiers, §14.6 baselines, §15, §16.1, the config defaults, `mpilot.toml.example`, `.claude/settings.json`, CLAUDE.md and the tests. Nothing else changes: still no Haiku, Opus always high, medium only for the §8.4 mechanical Sonnet cases. Dated rows above keep the 5.5 names as history. **Effort must now be set explicitly on every call:** Anthropic's models page (read 2026-12-24) lists `medium` as the API default effort for both 5.6 models, and thinking as adaptive and always on, so a call that leaves effort unset would silently run Opus at medium, which NFR-12 forbids | Owner decision, to use the newest Opus and Sonnet (best performance is the metric). The IDs, the default effort and the always-on thinking come from the docs page https://platform.claude.com/docs/en/about-claude/models/overview, not from a live API call; they are re-verified in P4-01 and the effort-must-be-explicit rule gets a test in P4-09. Prices are not in the spec (the price table stays empty until copied with a date, B7). Older IDs still pass config validation, so a run can be pinned to 5.5 to reproduce an older result |
 
 ---
 
 ## Appendix A: Facts to re-verify at build time
 - The Agent SDK on subscriptions: current policy and whether usage draws from plan limits or a separate credit.
 - Agent SDK option names for disabling built-in tools, hooks, `max_turns`, and usage reporting.
-- Current model IDs for Opus 5.5 and Sonnet 5.5, and how to set high and medium effort per call through the Agent SDK and Messages API (FR-22 depends on per-call effort control).
+- Current model IDs for Opus 5.6 and Sonnet 5.6, and how to set high and medium effort per call through the Agent SDK and Messages API (FR-22 depends on per-call effort control). The models page lists `medium` as both 5.6 models' default effort, so confirm that every call sets effort explicitly, `high` included, and that nothing is left to the default.
 - Codemod commands and flags: `types-react-codemod`, React/Next codemods, `bump-pydantic`, OpenRewrite recipes.
 - GitHub fine-grained PAT and App permission names.
 - Claude Code subagent frontmatter fields (`model`, `effort`, `tools`) in your installed version.

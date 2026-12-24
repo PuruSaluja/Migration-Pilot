@@ -47,7 +47,7 @@ Proposal: a minimal gitleaks post-hook on every tool output from Phase 4 on. Pha
 
 **A4 [CALL] No Haiku inside the Agent SDK either.**
 Claude Code, which the SDK wraps, may use a small or fast background model, and NFR-12 forbids Haiku anywhere.
-Proposal: `AgentSDKRuntime` pins every model setting the SDK exposes to Sonnet 5.5, and checks the per-model usage the SDK reports after each call. Any model other than the routed one gives `ForbiddenModelError`. The mechanism is verified in P4-01.
+Proposal: `AgentSDKRuntime` pins every model setting the SDK exposes to Sonnet 5.6, and checks the per-model usage the SDK reports after each call. Any model other than the routed one gives `ForbiddenModelError`. The mechanism is verified in P4-01.
 For this build process I recommend the same pin in `.claude/settings.json`. That's a settings change, so it needs your OK.
 
 **A5 SDK lockdown, explicit list** (adds to §8.1):
@@ -125,7 +125,7 @@ FR-21 says resume "continues from the last completed tool call". Proposal:
 A cassette records traffic at the `AgentRuntime` boundary as JSONL: role-call requests, tool calls and results. Recording happens only during owner-triggered e2e runs, and inputs are secret-scanned before writing, because cassettes go into a public repo.
 
 **B7 Model IDs and prices.**
-`claude-opus-5-5` and `claude-sonnet-5-5`, re-verified in P4-01. The price table stays empty and the USD column shows "n/a" until prices are copied from the official pricing page with a date. No guessed prices.
+`claude-opus-5-6` and `claude-sonnet-5-6`, re-verified in P4-01. The price table stays empty and the USD column shows "n/a" until prices are copied from the official pricing page with a date. No guessed prices.
 
 **B8 [CALL] What the routing policies mean.** Proposal:
 - **`all_opus`:** every role on Opus/high, including the Explorer and PR Writer. It's the "all-Opus" comparison point.
