@@ -471,37 +471,39 @@ _WORKSPACE_ALIAS: Final = re.compile(r"\A(@[^/@\s]+/[^/@\s]+|[^@/\s][^@\s]*)@")
 #: and tsconfig-paths' and ts-node's `TS_NODE_PROJECT` (a tsconfig, or a directory holding one)
 #: and `TS_NODE_BASEURL` (a `baseUrl` replacing the tsconfig's).
 _SETTINGS: Final = "NODE_PATH|TS_NODE_PROJECT|TS_NODE_BASEURL"
-_WORD_VALUE: Final = r"""(?:"[^"]*"|'[^']*'|\$\([^)]*\)|`[^`]*`|[^\s;&|()<>'"`])"""
-#: `NAME=value` in a script, a shell file or a command line (the value may be quoted or hold a
-#: `$(...)`).
-_SETTING_WORD: Final = re.compile(rf"(?<![\w.$-])({_SETTINGS})=({_WORD_VALUE}*)")
+#: Where a script, a shell file or a command line sets one (`_setting_words` reads the value).
+_SETTING_NAME: Final = re.compile(rf"(?<![\w.$-])({_SETTINGS})=")
 #: `NAME=value` on a line of a `.env` file (dotenv, env-cmd, react-scripts load them).
 _SETTING_LINE: Final = re.compile(
-    rf"^[ \t]*(?:export[ \t]+)?({_SETTINGS})[ \t]*=[ \t]*(.*?)[ \t]*$", re.MULTILINE
+    rf"^[ \t]*(?:export[ \t]+)?({_SETTINGS})[ \t]*=(.*)$", re.MULTILINE
 )
 #: A make assignment in a shell file or Makefile (`NAME := value`, `?=`, `+=`, `NAME = value`):
-#: never a bare `NAME=value cmd`, whose value `_SETTING_WORD` reads and whose rest is a command.
+#: never a bare `NAME=value cmd`, whose value `_setting_words` reads and whose rest is a command.
 _MAKE_ASSIGNMENT: Final = re.compile(
-    rf"^[ \t]*(?:export[ \t]+)?({_SETTINGS})(?:[ \t]*(?::{{1,3}}|[?+])=|[ \t]+=)[ \t]*(.*?)[ \t]*$",
+    rf"^[ \t]*(?:export[ \t]+)?({_SETTINGS})(?:[ \t]*(?::{{1,3}}|[?+])=|[ \t]+=)(.*)$",
     re.MULTILINE,
 )
 #: A script name that runs tests, as a whole word (`test`, `test:unit`, `e2e`), not `inspect`.
 _TEST_SCRIPT_NAME: Final = re.compile(
     r"(?:^|[:_\-.])(?:tests?|specs?|e2e)(?:$|[:_\-.])", re.IGNORECASE
 )
+#: One command-line argument: quoted, or up to a space or a quote.
+_ARGUMENT: Final = r"""(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|()<>'"`]+)"""
 #: A tsconfig named on a command line (ts-node `--project`/`-P`, tsx `--tsconfig`, `tsc -p`).
 _PROJECT_FLAG: Final = re.compile(
-    rf"(?<![\w-])(?:--project|--tsconfig|-[pP])(?:=|[ \t]+)({_WORD_VALUE}+)"
+    rf"(?<![\w-])(?:--project|--tsconfig|-[pP])(?:=|[ \t]+)({_ARGUMENT})"
 )
 #: A literal directory a script moves to before what follows runs.
-_CD_TARGET: Final = re.compile(rf"(?:^|[\s;&|(])(?:cd|pushd)[ \t]+({_WORD_VALUE}+)")
+_CD_TARGET: Final = re.compile(rf"(?:^|[\s;&|(])(?:cd|pushd)[ \t]+({_ARGUMENT})")
 _ENV_FILE: Final = re.compile(r"\.env(?:\..+)?\Z")
 #: Files a test command may run that can set the variables above.
+_JUST_FILE: Final = re.compile(r"\.?[Jj]ustfile\Z")
 _SHELL_FILE: Final = re.compile(r"(?:.+\.(?:sh|bash|mk)|(?:GNU)?[Mm]akefile|\.?[Jj]ustfile)\Z")
-#: An entry starting from the directory the command runs in (also make's `$(CURDIR)`).
+#: An entry starting from the directory the command runs in (also make's `$(CURDIR)` and just's
+#: `{{justfile_directory()}}`).
 _CWD_VARIABLE: Final = re.compile(
-    r"\A(?:\$\$?(?:PWD|INIT_CWD|\{PWD\}|\{INIT_CWD\})|\$\((?:pwd|PWD|CURDIR|shell pwd)\)|`pwd`)"
-    r"(?=/|\Z)"
+    r"\A(?:\$\$?(?:PWD|INIT_CWD|\{PWD\}|\{INIT_CWD\})|\$\((?:pwd|PWD|CURDIR|shell pwd)\)|`pwd`"
+    r"|\{\{\s*(?:justfile|invocation)_directory\(\)\s*\}\})(?=/|\Z)"
 )
 #: More directories than this from one script's `cd`s are not followed.
 MAX_MOVES: Final = 32
@@ -512,6 +514,12 @@ _TSCONFIG_NAMES: Final = re.compile(
 _TS_MENTIONS: Final = re.compile(r'"(?:paths|baseUrl)"')
 #: More tsconfig `paths` patterns than this, over the whole tree, block (too deep to read).
 MAX_PATH_ALIASES: Final = 10_000
+#: More settings and project flags than this, over the whole tree, block.
+MAX_SETTINGS: Final = 10_000
+#: More `NODE_PATH` / `baseUrl` / `paths` lookups than this in one scan block.
+MAX_LOOKUPS: Final = 5_000_000
+#: Type declarations, which a `paths` entry may name: no tool runs them.
+_DECLARATIONS: Final = (".d.ts", ".d.mts", ".d.cts")
 _OUTSIDE: Final = "\0outside"  # a `baseUrl` leaving the tree: its names load nothing in it
 
 
@@ -1663,6 +1671,13 @@ _NODE_BUILTINS: Final = frozenset(
     | {"timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi"}
     | {"worker_threads", "zlib", "test", "sqlite"}
 )
+#: The names node resolves to itself, whole: `util`, but not `util/setup`, which `NODE_PATH` or a
+#: tsconfig may map (checked with node). `test` and `sqlite` are builtins only as `node:test`.
+_BUILTIN_SPECIFIERS: Final = (_NODE_BUILTINS - {"test", "sqlite"}) | {
+    *("assert/strict", "dns/promises", "fs/promises", "inspector/promises", "path/posix"),
+    *("path/win32", "readline/promises", "stream/consumers", "stream/promises", "stream/web"),
+    *("timers/promises", "util/types"),
+}
 
 
 @dataclass(frozen=True)
@@ -1684,9 +1699,9 @@ class _Entries:
 @dataclass(frozen=True)
 class _PathMap:
     """One tsconfig `paths` entry (P2-15i): a name matching `pattern` (at most one `*`) may
-    load each of `targets`, the `*` replaced by what it matched, from the directory `base`."""
+    load each of `targets`, the `*` replaced by what it matched, from each of `bases`."""
 
-    base: str
+    bases: tuple[str, ...]
     pattern: str
     targets: tuple[str, ...]
 
@@ -1719,6 +1734,10 @@ class _Packages:
     packed: Mapping[str, str] = field(default_factory=dict)  # alias -> tarball path
     roots: tuple[str, ...] = ()  # NODE_PATH and tsconfig `baseUrl` directories
     maps: tuple[_PathMap, ...] = ()  # tsconfig `paths`
+    directories: frozenset[str] = frozenset()  # every directory holding a tree file
+    #: `elsewhere`'s answers, and how many lookups they took (capped by MAX_LOOKUPS)
+    found: dict[str, frozenset[str]] = field(default_factory=dict, compare=False)
+    lookups: list[int] = field(default_factory=lambda: [0], compare=False)
 
     @staticmethod
     def read(
@@ -1758,7 +1777,8 @@ class _Packages:
                 for entry in aliased:
                     if all(entry[0] != known for known, _ in by_name.get(key, [])):
                         by_name.setdefault(key, []).append(entry)
-        settings = _resolution_settings(tree, paths, by_dir, test_cmd)
+        directories = _directories(paths)
+        settings = _resolution_settings(tree, paths, by_dir, test_cmd, directories)
         maps, bases, tsconfig_warnings = _tsconfig_maps(
             tree, paths, settings.projects, settings.base_urls
         )
@@ -1766,8 +1786,9 @@ class _Packages:
             {n: tuple(e) for n, e in by_name.items()},
             by_dir,
             packed,
-            tuple(dict.fromkeys([*settings.roots, *bases])),
+            tuple(r for r in dict.fromkeys([*settings.roots, *bases]) if r in directories),
             tuple(maps),
+            directories,
         )
         return packages, [*settings.warnings, *tsconfig_warnings]
 
@@ -1778,12 +1799,13 @@ class _Packages:
         if name in self.packed:
             tarball = self.packed[name]
             reason = f"its code packed in {tarball!r}, which the scan cannot read"
-            return _Entries(missing=(tarball,), reason=reason)
-        found = self.by_name.get(name)
-        if not found:
+            out = _Entries(missing=(tarball,), reason=reason)
+        else:
+            out = _Entries()
+        found = self.by_name.get(name, ())
+        if not found and not out.missing:
             return None
         subpath = "." + spec[len(name) :]
-        out = _Entries()
         for directory, data in found:
             out |= _package_entries(directory, data, subpath, paths, as_path=as_path)
         return out
@@ -1810,21 +1832,30 @@ class _Packages:
         required: each tool that honors them falls back to installed packages, and some
         (jest's option values, vitest) never use tsconfig names unless a loader such as
         `tsconfig-paths/register` is in play, which the scan does not track."""
-        candidates = [posixpath.join(root, spec) if root else spec for root in self.roots]
+        if spec in self.found:
+            return self.found[spec]
+        candidates = [posixpath.join(root, spec) for root in self.roots]
+        self.lookups[0] += len(self.roots) + len(self.maps)
         for mapped in self.maps:
-            candidates += [
-                posixpath.join(mapped.base, t) if mapped.base else t
-                for t in mapped.candidates(spec)
-            ]
+            names = mapped.candidates(spec)
+            self.lookups[0] += len(names) * len(mapped.bases)
+            if self.lookups[0] > MAX_LOOKUPS:
+                break
+            candidates += [posixpath.join(base, n) for base in mapped.bases for n in names]
+        if self.lookups[0] > MAX_LOOKUPS:
+            raise _TooMuchError(f"more than {MAX_LOOKUPS} module lookups")
         out: set[str] = set()
         for candidate in candidates:
             target = _inside(candidate)
-            if not target or _is_package_path(target):
+            if not target or posixpath.dirname(target) not in self.directories:
+                continue
+            if _is_package_path(target):
                 continue
             out.update(_existing(target, paths))
             if (data := self.by_dir.get(target)) is not None:  # a directory with a manifest
                 out.update(_package_entries(target, data, ".", paths, as_path=False).files)
-        return frozenset(out)
+        self.found[spec] = frozenset(f for f in out if not f.endswith(_DECLARATIONS))
+        return self.found[spec]
 
 
 def _package_entries(
@@ -1938,8 +1969,9 @@ def _repo_package(
     modules never do). An entry a tool takes that is not in the tree blocks: it is built, so
     what it loads cannot be read. The files the name reaches through `NODE_PATH` or a
     tsconfig's `baseUrl` / `paths` count too, and never block (`_Packages.elsewhere`)."""
-    if text.startswith("node:") or _package_of(text) in _NODE_BUILTINS:
+    if text.startswith("node:") or text in _BUILTIN_SPECIFIERS:
         return None
+    builtin = _package_of(text) in _NODE_BUILTINS  # no package of that name is looked for
     internal = text.startswith("#") and not as_path
     specs = [text] if as_path or internal else _package_specs(key, text)
     try:
@@ -1947,14 +1979,19 @@ def _repo_package(
             found: list[_Entries] = [packages.internal(config, text, paths)]
         else:
             found = [
-                e for s in specs if (e := packages.named(s, paths, as_path=as_path)) is not None
+                e
+                for s in ([] if builtin else specs)
+                if (e := packages.named(s, paths, as_path=as_path)) is not None
             ]
     except _TooMuchError:
         found, why = [_Entries(missing=(text,))], "an `exports` map nested too deep to read"
     else:
         why = ""
     if not (as_path or internal):
-        found += [_Entries(extra) for s in specs if (extra := packages.elsewhere(s, paths))]
+        try:
+            found += [_Entries(extra) for s in specs if (extra := packages.elsewhere(s, paths))]
+        except _TooMuchError as error:
+            found.append(_Entries(missing=(text,), reason=f"too many places to look ({error})"))
     if not found:
         return None
     entries = _Entries()
@@ -2069,12 +2106,101 @@ def _dequote(value: str) -> str:
     return re.sub(r"""(["'])(.*?)\1""", r"\2", value)
 
 
-def _env_value(raw: str) -> str:
-    """A `.env` or Makefile value: the quoted text, or the bare text up to a `#` (dotenv ends
-    an unquoted value there, and make starts a comment)."""
+def _assigned(raw: str, *, just: bool = False) -> str:
+    """The value of a `.env` line or a make assignment: the quoted text, or the bare text up to a
+    `#` (dotenv ends an unquoted value there, and make starts a comment). A quoted text with more
+    after it is an expression, returned with its quotes (it is not readable). In a justfile
+    (`just`) bare text is an expression, returned as just writes one in a recipe: `{{...}}`."""
+    raw = raw.strip()
     if raw[:1] in ("'", '"') and (end := raw.find(raw[0], 1)) > 0:
-        return raw[1:end]
-    return raw.split("#", 1)[0].strip()
+        rest = raw[end + 1 :].strip()
+        return raw[1:end] if not rest or rest.startswith("#") else raw
+    value = raw.split("#", 1)[0].strip()
+    return f"{{{{{value}}}}}" if just and value else value
+
+
+def _setting_words(text: str) -> Iterator[tuple[str, str]]:
+    """(name, value) for each setting a shell text makes, value unquoted. Read line by line in one
+    pass, keeping track of quotes: a setting inside a quoted command (`sh -c 'NODE_PATH=src x'`)
+    or argument (`export "NODE_PATH=src"`) ends at that quote. A comment is not read."""
+    for line in text.split("\n"):
+        if _SETTING_NAME.search(line) is None:
+            continue
+        quote, i = "", 0
+        while i < len(line):
+            char = line[i]
+            if (match := _SETTING_NAME.match(line, i)) is not None:
+                value, i = _word_value(line, match.end(), quote)
+                yield match.group(1), value
+                continue
+            if char == "\\":
+                i += 2
+                continue
+            if char in "'\"":
+                quote = char if not quote else "" if quote == char else quote
+            elif char == "#" and not quote and (i == 0 or line[i - 1] in " \t;"):
+                break
+            i += 1
+
+
+def _word_value(line: str, i: int, quote: str) -> tuple[str, int]:
+    """The rest of the shell word at `i`, unquoted, and where it ends; `quote` is the one already
+    open. `$(...)`, `${...}`, backticks and just's `{{...}}` are kept whole (one that does not
+    close takes the rest of the line)."""
+    out: list[str] = []
+    while i < len(line):
+        char = line[i]
+        if char == quote or char.isspace() or char in ";&|()<>":
+            break
+        if char == "\\":
+            if quote and line[i + 1 : i + 2] == quote:
+                break  # an escaped quote closing a command nested in this one
+            out.append(line[i + 1 : i + 2])
+            i += 2
+            continue
+        if char in "'\"":
+            end = line.find(char, i + 1)
+            outer = line.find(quote, i + 1) if quote else -1
+            if end < 0 or 0 <= outer < end:
+                break
+            out.append(line[i + 1 : end])
+            i = end + 1
+            continue
+        if line.startswith("$(", i):
+            end = _balanced(line, i + 1)
+        elif line.startswith("${", i):
+            end = line.find("}", i)
+        elif line.startswith("{{", i):
+            end = line.find("}}", i) + 1
+        elif char == "`":
+            end = line.find("`", i + 1)
+        else:
+            end = i
+        end = end if end >= i else len(line)
+        out.append(line[i : end + 1])
+        i = end + 1
+    return "".join(out), i
+
+
+def _balanced(line: str, start: int) -> int:
+    """Where the parenthesis at `start` closes, or -1."""
+    depth = 0
+    for i in range(start, len(line)):
+        depth += {"(": 1, ")": -1}.get(line[i], 0)
+        if depth == 0:
+            return i
+    return -1
+
+
+def _directories(paths: frozenset[str]) -> frozenset[str]:
+    """Every directory holding a tree file, at any depth (`""` is the root)."""
+    out: set[str] = {""}
+    for path in paths:
+        directory = posixpath.dirname(path)
+        while directory not in out:
+            out.add(directory)
+            directory = posixpath.dirname(directory)
+    return frozenset(out)
 
 
 def _setting_entries(name: str, value: str, base: str) -> tuple[list[tuple[int, str]], bool]:
@@ -2092,7 +2218,7 @@ def _setting_entries(name: str, value: str, base: str) -> tuple[list[tuple[int, 
             continue
         if (cwd := _CWD_VARIABLE.match(entry)) is not None:
             entry = "./" + entry[cwd.end() :].lstrip("/")
-        if any(char in entry for char in "$`%"):
+        if "{{" in entry or any(char in entry for char in "$`%'\""):
             readable = False
             continue
         if entry.startswith("/"):
@@ -2137,6 +2263,7 @@ def _resolution_settings(
     paths: frozenset[str],
     manifests: Mapping[str, Mapping[str, Any]],
     test_cmd: str | None,
+    directories: frozenset[str],
 ) -> _Settings:
     """Every `NODE_PATH`, `TS_NODE_BASEURL` and `TS_NODE_PROJECT` the repository sets, and
     every tsconfig a `--project`/`--tsconfig`/`-p` flag names (jest's resolver and node's
@@ -2146,12 +2273,22 @@ def _resolution_settings(
     literal directory the script `cd`s to; from shell scripts, Makefiles and justfiles, from
     the root, their directory and where they `cd`; from `.env*` files, from their directory;
     and from the test command the run judges, from the root. A value the scan cannot read
-    blocks; a file the host cannot read (a symlink, an encrypted `.env`) is only reported.
+    blocks; a file the host cannot read (a symlink, an encrypted `.env`, one over the size cap)
+    is only reported.
     A `NODE_PATH` that a test-named script or the test command sets to a directory holding no
-    tree file blocks too: it is a build output, so what tests
-    load from it cannot be read (`tsc && NODE_PATH=dist mocha`)."""
+    tree file blocks too: it is a build output, so what tests load from it cannot be read
+    (`tsc && NODE_PATH=dist mocha`). More than MAX_SETTINGS settings and flags block."""
     settings = _Settings()
     reported: set[tuple[str, str]] = set()
+    count = 0
+
+    def too_many() -> bool:
+        nonlocal count
+        count += 1
+        if count > MAX_SETTINGS:
+            message = f"more than {MAX_SETTINGS} module settings; the rest were not read"
+            report(ScanIssue.TOO_DEEP, "", "NODE_PATH", message)
+        return count > MAX_SETTINGS
 
     def report(kind: ScanIssue, where: str, key: str, message: str) -> None:
         if (where, message) not in reported:
@@ -2179,7 +2316,7 @@ def _resolution_settings(
             settings.base_urls += targets
         for places in by_entry.values() if tests and name == "NODE_PATH" else []:
             # an entry blocks only when no place it may resolve from holds a file
-            if all(t and not any(p.startswith(f"{t}/") for p in paths) for t in places):
+            if not any(t in directories for t in places):
                 message = (
                     f"{what} sets NODE_PATH to {places[0]!r}, which holds no file in the tree "
                     "(a build output?); what tests load from it is not classified"
@@ -2193,27 +2330,34 @@ def _resolution_settings(
             report(ScanIssue.UNREAD_VALUE, where, name, message)
 
     def read_words(text: str, bases: list[str], where: str, what: str, *, tests: bool) -> None:
-        for match in _SETTING_WORD.finditer(text):
-            take(match.group(1), _dequote(match.group(2)), bases, where, what, tests=tests)
-        for match in _PROJECT_FLAG.finditer(text):
-            value = _dequote(match.group(1))
+        for name, value in _setting_words(text):
+            if too_many():
+                return
+            take(name, value, bases, where, what, tests=tests)
+        for value in dict.fromkeys(_dequote(m.group(1)) for m in _PROJECT_FLAG.finditer(text)):
+            if too_many():
+                return
             if any(char in value for char in "$`%") or value.startswith("/"):
                 continue  # a flag's value is read when literal; `-p` is too common to block on
             for base in bases:
                 target = _inside(posixpath.join(base, value) if base else value)
-                if target:  # a `.json` file, or a directory holding a tsconfig (`cp -p x` is not)
-                    settings.projects += [
-                        p
-                        for p in (
-                            target if target.endswith(".json") else "",
-                            f"{target}/tsconfig.json",
-                        )
-                        if p in paths
-                    ]
+                if target and f"{target}/tsconfig.json" in paths:
+                    settings.projects.append(f"{target}/tsconfig.json")
+                elif (
+                    target
+                    and target.endswith(".json")
+                    and target in paths  # and a tsconfig, not the file of `cp -p data.json x`
+                    and '"compilerOptions"' in (tree.read_text(target) or "")
+                ):
+                    settings.projects.append(target)
 
     def read_lines(text: str, bases: list[str], where: str, pattern: re.Pattern[str]) -> None:
+        just = _JUST_FILE.match(posixpath.basename(where)) is not None
         for match in pattern.finditer(text):
-            take(match.group(1), _env_value(match.group(2)), bases, where, where, tests=False)
+            if too_many():
+                return
+            value = _assigned(match.group(2), just=just)
+            take(match.group(1), value, bases, where, where, tests=False)
 
     def text_of(path: str) -> str:
         text = tree.read_text(path)
@@ -2372,36 +2516,34 @@ def _tsconfig_maps(
     if len(names) > MAX_CONFIG_FILES:
         message = f"more than {MAX_CONFIG_FILES} tsconfig files; the rest were not read"
         warnings.append(_warning(ScanIssue.TOO_MANY, "", message))
-    maps: list[_PathMap] = []
+    mappings: dict[int, tuple[Mapping[str, Any], dict[str, None]]] = {}  # one per file setting it
     bases: list[str] = []
     env_bases = list(base_urls)
     for path in names[:MAX_CONFIG_FILES]:
         mapping, from_dir, base = resolve(path, frozenset({path}))
-        if base is not None and base != _OUTSIDE:
+        if base is None:
+            starts = [from_dir, posixpath.dirname(path)]
+        elif base == _OUTSIDE:
+            starts = []
+        else:
+            starts = [base]
             bases.append(base)
-        starts = (
-            []
-            if base == _OUTSIDE
-            else [base]
-            if base is not None
-            else [from_dir, posixpath.dirname(path)]
-        )
-        for pattern, targets in (mapping or {}).items():
-            if isinstance(pattern, str) and pattern.count("*") <= 1 and isinstance(targets, list):
-                found = tuple(t for t in targets if isinstance(t, str))
-                for start in dict.fromkeys([*starts, *env_bases]):
-                    maps.append(_PathMap(start, pattern, found))
+        if mapping is not None:
+            known = mappings.setdefault(id(mapping), (mapping, {}))
+            known[1].update(dict.fromkeys([*starts, *env_bases]))
     out: list[_PathMap] = []
-    total = 0  # targets, so one pattern with a huge list cannot make every lookup run away
-    for mapped in dict.fromkeys(maps):
-        total += max(1, len(mapped.targets))
-        if total > MAX_PATH_ALIASES:
-            message = (
-                f"more than {MAX_PATH_ALIASES} tsconfig `paths` targets; the rest were not read"
-            )
-            warnings.append(_warning(ScanIssue.TOO_DEEP, "", message))
-            break
-        out.append(mapped)
+    total = 0  # declared targets, so one pattern with a huge list counts for what it is
+    for mapping, places in mappings.values():
+        for pattern, targets in mapping.items():
+            if not isinstance(targets, list) or pattern.count("*") > 1:
+                continue
+            found = tuple(target for target in targets if isinstance(target, str))
+            total += max(1, len(found))
+            if total <= MAX_PATH_ALIASES:
+                out.append(_PathMap(tuple(places), pattern, found))
+    if total > MAX_PATH_ALIASES:
+        message = f"more than {MAX_PATH_ALIASES} tsconfig `paths` targets; the rest were not read"
+        warnings.append(_warning(ScanIssue.TOO_DEEP, "", message))
     return out, list(dict.fromkeys(bases)), warnings
 
 

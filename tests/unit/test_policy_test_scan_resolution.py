@@ -25,6 +25,7 @@ tool falls back to installed packages), and a value the scan cannot read blocks.
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -1088,3 +1089,158 @@ def test_the_same_unreadable_setting_twice_is_reported_once() -> None:
     script = "NODE_PATH=$SRC jest && NODE_PATH=$SRC mocha"
     found = full({**NODE_PATH_SETUP, "package.json": manifest("root", scripts={"test": script})})
     assert blocking(found) == [(ScanIssue.UNREAD_VALUE, "package.json", "NODE_PATH")]
+
+
+# ---------------------------------------------------------------- after the final review
+
+
+@pytest.mark.parametrize("name", ["util/setup", "test/setup", "constants/setup"])
+def test_a_name_under_a_directory_called_like_a_node_module_is_looked_up(name: str) -> None:
+    # node loaded each from NODE_PATH=src: only the whole name `util` is node's own
+    config = f"module.exports = {{ setupFiles: ['{name}'] }};"
+    script = {"package.json": manifest("root", scripts={"test": "NODE_PATH=src jest"})}
+    assert (
+        f"src/{name}.js" in full({**script, "jest.config.js": config, f"src/{name}.js": ""}).files
+    )
+    paths = {"tsconfig.json": tsconfig(paths={f"{name.split('/')[0]}/*": ["qa/*"]})}
+    assert "qa/setup.js" in full({**paths, "jest.config.js": config, "qa/setup.js": ""}).files
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("t.sh", 'export "NODE_PATH=src"\nmocha "test/**/*.js"\n'),
+        ("t.sh", 'export NODE_PATH=src\necho "NODE_PATH=$NODE_PATH"\nmocha "test/**/*.js"\n'),
+        ("t.sh", "export NODE_PATH=src\n# export NODE_PATH=$(npm root -g)\nmocha\n"),
+        ("t.sh", 'sh -c "NODE_PATH=\'src\' mocha" "x"\n'),
+        ("t.sh", 'sh -c "sh -c \\"NODE_PATH=src\\" x"\n'),
+        ("t.sh", "NODE_PATH=s\\rc mocha\n"),
+        ("t.sh", "NODE_PATH=src:${NODE_PATH} mocha\n"),
+        ("justfile", "t:\n  NODE_PATH={{justfile_directory()}}/src mocha\n"),
+        ("justfile", 'export NODE_PATH := "src" # where\n'),
+    ],
+)
+def test_a_shell_word_is_read_as_the_shell_reads_it(name: str, text: str) -> None:
+    found = full({**SHELL_SETUP, name: text})
+    assert "src/testing/setup.js" in found.files
+    assert blocking(found) == []
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        'env "NODE_PATH=src" mocha "test/**/*.js"',
+        'concurrently "cross-env NODE_PATH=src mocha" "tsc -w"',
+        "cross-env 'TS_NODE_PROJECT=config/ts/test.json' mocha 'test/**/*.ts'",
+        'concurrently "ts-node -P config/ts/test.json x.ts" "tsc -w"',
+    ],
+)
+def test_a_quoted_setting_or_flag_in_a_script_ends_at_its_quote(script: str) -> None:
+    found = full({**TS_PROJECT, "package.json": manifest("root", scripts={"test": script})})
+    assert "src/testing/setup.js" in found.files
+    assert blocking(found) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("justfile", "t:\n  NODE_PATH={{root}}/src mocha\n"),
+        ("justfile", 'export NODE_PATH := justfile_directory() / "src"\n'),
+        ("justfile", 'NODE_PATH := "a" + "b"\n'),
+        ("justfile", "NODE_PATH := source_dir\n"),
+        ("t.sh", 'NODE_PATH="$(cd "$(dirname "$0")" && pwd)/src" mocha\n'),
+        ("t.sh", "NODE_PATH=$(oops mocha\n"),
+        ("t.sh", "NODE_PATH=`oops` mocha\n"),
+        ("t.sh", "NODE_PATH='oops mocha\nNODE_PATH=$X y\n"),
+        ("t.sh", "sh -c \"NODE_PATH=it's\" 'x' NODE_PATH=$X\n"),
+    ],
+)
+def test_a_shell_or_just_expression_the_scan_cannot_read_blocks(name: str, text: str) -> None:
+    found = full({**SHELL_SETUP, name: text})
+    assert blocking(found) == [(ScanIssue.UNREAD_VALUE, name, "NODE_PATH")]
+
+
+def test_a_type_declaration_named_by_paths_is_not_code() -> None:
+    tree = {
+        "tsconfig.json": tsconfig(paths={"shim": ["types/shim.d.ts"]}),
+        "types/shim.d.ts": "export * from './gone.js';",
+        "jest.config.js": "module.exports = require('shim');",
+    }
+    found = full(tree)
+    assert found.configs == frozenset()
+    assert blocking(found) == []
+
+
+def test_a_tarball_alias_does_not_hide_the_package_of_that_name() -> None:
+    tree = {
+        **PRESET,
+        "package.json": manifest("root"),
+        "e2e/package.json": manifest("e2e", dependencies={"@org/real-preset": "file:./p.tgz"}),
+        "jest.config.js": "module.exports = { preset: '@org/real-preset' };",
+    }
+    found = full(tree)
+    assert "tools/preset/jest-preset.js" in found.configs  # still read, though it blocks
+    assert (ScanIssue.WORKSPACE_IMPORT, "jest.config.js", "preset") in blocking(found)
+
+
+def test_a_json_file_after_a_short_flag_that_is_no_tsconfig_is_ignored() -> None:
+    tree = {
+        "package.json": manifest("root", scripts={"copy": "cp -p data.json dist/"}),
+        "data.json": '{"paths": 1}\n{"paths": 2}\n',
+    }
+    assert blocking(full(tree)) == []
+
+
+def test_inherited_paths_count_once_however_many_files_extend_them() -> None:
+    paths = {f"@p{i}/*": [f"p{i}/*"] for i in range(100)}
+    tree = {"tsconfig.json": tsconfig(paths=paths)}
+    for i in range(150):
+        tree[f"packages/k{i}/tsconfig.json"] = json.dumps({"extends": "../../tsconfig.json"})
+    assert blocking(full(tree)) == []
+
+
+def test_more_settings_than_the_cap_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(test_scan, "MAX_SETTINGS", 2)
+    capped = [(ScanIssue.TOO_DEEP, "", "NODE_PATH")]
+    assert blocking(full({"t.sh": "NODE_PATH=a x\n" * 3})) == capped
+    assert blocking(full({"t.sh": "tsc -p a\ntsc -p b\ntsc -p c\n"})) == capped
+    assert blocking(full({".env": "NODE_PATH=a\n" * 3})) == capped
+
+
+def test_more_lookups_than_the_cap_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(test_scan, "MAX_LOOKUPS", 3)
+    config = {"jest.config.js": "module.exports = { setupFiles: ['x'] };"}
+    wide = {**config, "tsconfig.json": tsconfig(paths={"*": ["a/*", "b/*", "c/*"], "y": ["y"]})}
+    found = full(wide)
+    assert blocking(found) == [(ScanIssue.WORKSPACE_IMPORT, "jest.config.js", "setupFiles")]
+    assert "too many places to look" in next(w.message for w in found.warnings if w.blocking)
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        (".env", "NODE_PATH=a" + " " * 900_000 + "b"),
+        ("Makefile", "NODE_PATH = a" + " " * 900_000 + "b"),
+        ("t.sh", "NODE_PATH=$(" * 80_000),
+        ("t.sh", '"' + "NODE_PATH='x' " * 60_000),
+        ("t.sh", "cd $(" * 150_000),
+        ("t.sh", "".join(f"NODE_PATH=d{i} x\n" for i in range(9_000))),
+    ],
+)
+def test_a_hostile_settings_file_is_read_in_bounded_time(name: str, text: str) -> None:
+    files = {name: text, **{f"f{i}/x.js": "" for i in range(3_000)}}
+    start = time.monotonic()
+    full(files)
+    assert time.monotonic() - start < 10  # seconds; quadratic reading took minutes to hours
+
+
+def test_a_flag_naming_a_directory_reads_its_tsconfig_for_every_config_that_needs_it() -> None:
+    config = "module.exports = { setupFiles: ['testing/setup'] };"
+    tree = {
+        "package.json": manifest("root", scripts={"build": "tsc -p config/ts"}),
+        "config/ts/tsconfig.json": tsconfig(baseUrl="../../src"),
+        "src/testing/setup.js": "",
+        "jest.config.js": config,
+        "packages/a/jest.config.js": config,
+    }
+    assert "src/testing/setup.js" in full(tree).files
