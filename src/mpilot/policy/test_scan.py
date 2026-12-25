@@ -59,6 +59,18 @@ neither is a repo file.
   imports, a `preset` by name, or a setup, mocha or docblock value naming a repo package
   loads that package's entry (every `exports` condition, `main`, `module`, `browser`, index,
   subpaths), read as a config module or classified; one with no entry in the tree blocks.
+- **names resolved elsewhere** (P2-15i, `_Packages.read`, `_Packages.elsewhere`,
+  `_resolution_settings`, `_tsconfig_maps`): a dependency aliased to repo code (`file:`,
+  `link:`, `portal:`, a plain `./` path, pnpm `workspace:<name>@<range>`, also in `resolutions`
+  / `overrides`) is a repo package under its key (a tarball target blocks); a bare name is also
+  looked up under every `NODE_PATH` the repository sets (package.json scripts and where they
+  `cd`, shell scripts, Makefiles, justfiles, `.env*` files, the judged test command; a value
+  the scan cannot read blocks, as does a test script's `NODE_PATH` naming a build
+  output) and through the `baseUrl` and `paths` of every tsconfig/jsconfig and every tsconfig
+  `TS_NODE_PROJECT` or a `--project` flag names (an unreadable tsconfig that may set them
+  blocks); there a match counts and a miss is silent. jest's `moduleDirectories` never resolves
+  an option value (checked), so it is compared in the final run's resolved config only
+  (`runner_config.DISCOVERY_KEYS`).
 
 When jest's own resolved config is available (`policy/runner_config.py`, `jest --showConfig`
 run at baseline), `build_classifier(resolved=...)` adds the files it names, and a blocking
@@ -440,6 +452,67 @@ _SUBTEST: Final = re.compile(r" \(.*\)$")
 #: Configs inside these directories are test fixtures (data a test feeds to the tool under
 #: test), not configs any runner uses: their problems never block.
 FIXTURE_DIRS: Final = frozenset({"fixtures", "__fixtures__", "testdata"})
+
+# ---- names resolved elsewhere (P2-15i)
+
+#: Manifest fields whose entries a package manager installs under their key.
+_DEPENDENCY_FIELDS: Final = (
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+)
+#: Protocols that install a repo directory (or a tarball) under the dependency's key.
+_LOCAL_PROTOCOLS: Final = ("file:", "link:", "portal:")
+_PACKED: Final = re.compile(r"\.(?:tgz|tar|tar\.gz)\Z", re.IGNORECASE)
+#: pnpm's aliasing form `workspace:<name>@<range>`: the package `<name>`, under the key.
+_WORKSPACE_ALIAS: Final = re.compile(r"\A(@[^/@\s]+/[^/@\s]+|[^@/\s][^@\s]*)@")
+#: Variables that change how a bare name resolves: node's and jest's `NODE_PATH` (directories),
+#: and tsconfig-paths' and ts-node's `TS_NODE_PROJECT` (a tsconfig, or a directory holding one)
+#: and `TS_NODE_BASEURL` (a `baseUrl` replacing the tsconfig's).
+_SETTINGS: Final = "NODE_PATH|TS_NODE_PROJECT|TS_NODE_BASEURL"
+_WORD_VALUE: Final = r"""(?:"[^"]*"|'[^']*'|\$\([^)]*\)|`[^`]*`|[^\s;&|()<>'"`])"""
+#: `NAME=value` in a script, a shell file or a command line (the value may be quoted or hold a
+#: `$(...)`).
+_SETTING_WORD: Final = re.compile(rf"(?<![\w.$-])({_SETTINGS})=({_WORD_VALUE}*)")
+#: `NAME=value` on a line of a `.env` file (dotenv, env-cmd, react-scripts load them).
+_SETTING_LINE: Final = re.compile(
+    rf"^[ \t]*(?:export[ \t]+)?({_SETTINGS})[ \t]*=[ \t]*(.*?)[ \t]*$", re.MULTILINE
+)
+#: A make assignment in a shell file or Makefile (`NAME := value`, `?=`, `+=`, `NAME = value`):
+#: never a bare `NAME=value cmd`, whose value `_SETTING_WORD` reads and whose rest is a command.
+_MAKE_ASSIGNMENT: Final = re.compile(
+    rf"^[ \t]*(?:export[ \t]+)?({_SETTINGS})(?:[ \t]*(?::{{1,3}}|[?+])=|[ \t]+=)[ \t]*(.*?)[ \t]*$",
+    re.MULTILINE,
+)
+#: A script name that runs tests, as a whole word (`test`, `test:unit`, `e2e`), not `inspect`.
+_TEST_SCRIPT_NAME: Final = re.compile(
+    r"(?:^|[:_\-.])(?:tests?|specs?|e2e)(?:$|[:_\-.])", re.IGNORECASE
+)
+#: A tsconfig named on a command line (ts-node `--project`/`-P`, tsx `--tsconfig`, `tsc -p`).
+_PROJECT_FLAG: Final = re.compile(
+    rf"(?<![\w-])(?:--project|--tsconfig|-[pP])(?:=|[ \t]+)({_WORD_VALUE}+)"
+)
+#: A literal directory a script moves to before what follows runs.
+_CD_TARGET: Final = re.compile(rf"(?:^|[\s;&|(])(?:cd|pushd)[ \t]+({_WORD_VALUE}+)")
+_ENV_FILE: Final = re.compile(r"\.env(?:\..+)?\Z")
+#: Files a test command may run that can set the variables above.
+_SHELL_FILE: Final = re.compile(r"(?:.+\.(?:sh|bash|mk)|(?:GNU)?[Mm]akefile|\.?[Jj]ustfile)\Z")
+#: An entry starting from the directory the command runs in (also make's `$(CURDIR)`).
+_CWD_VARIABLE: Final = re.compile(
+    r"\A(?:\$\$?(?:PWD|INIT_CWD|\{PWD\}|\{INIT_CWD\})|\$\((?:pwd|PWD|CURDIR|shell pwd)\)|`pwd`)"
+    r"(?=/|\Z)"
+)
+#: More directories than this from one script's `cd`s are not followed.
+MAX_MOVES: Final = 32
+#: tsconfig/jsconfig files whose `paths` and `baseUrl` may map a bare name to repo files.
+_TSCONFIG_NAMES: Final = re.compile(
+    f"{translate('tsconfig*.json')}|{translate('jsconfig*.json')}", re.IGNORECASE
+)
+_TS_MENTIONS: Final = re.compile(r'"(?:paths|baseUrl)"')
+#: More tsconfig `paths` patterns than this, over the whole tree, block (too deep to read).
+MAX_PATH_ALIASES: Final = 10_000
+_OUTSIDE: Final = "\0outside"  # a `baseUrl` leaving the tree: its names load nothing in it
 
 
 class ScanIssue(StrEnum):
@@ -1599,9 +1672,32 @@ class _Entries:
 
     files: frozenset[str] = frozenset()
     missing: tuple[str, ...] = ()
+    #: Why the missing entries cannot be read, when it is not that they are not in the tree.
+    reason: str = ""
 
     def __or__(self, other: _Entries) -> _Entries:
-        return _Entries(self.files | other.files, self.missing + other.missing)
+        return _Entries(
+            self.files | other.files, self.missing + other.missing, self.reason or other.reason
+        )
+
+
+@dataclass(frozen=True)
+class _PathMap:
+    """One tsconfig `paths` entry (P2-15i): a name matching `pattern` (at most one `*`) may
+    load each of `targets`, the `*` replaced by what it matched, from the directory `base`."""
+
+    base: str
+    pattern: str
+    targets: tuple[str, ...]
+
+    def candidates(self, spec: str) -> list[str]:
+        head, star, tail = self.pattern.partition("*")
+        if not star:
+            return list(self.targets) if spec == self.pattern else []
+        if len(spec) < len(head) + len(tail) or not (spec.startswith(head) and spec.endswith(tail)):
+            return []
+        middle = spec[len(head) : len(spec) - len(tail)]
+        return [target.replace("*", middle) for target in self.targets]
 
 
 @dataclass(frozen=True)
@@ -1609,13 +1705,27 @@ class _Packages:
     """The repository's own packages (P2-15f): a workspace install links each into
     `node_modules`, so a bare name loads its code. Every `package.json` with a `name` outside
     installed packages and fixture directories counts; two with one name both do. `by_dir`
-    holds every manifest, for `#name` imports, which resolve through the nearest one."""
+    holds every manifest, for `#name` imports, which resolve through the nearest one.
+
+    P2-15i adds the other ways a bare name reaches repo code: a dependency aliased to a repo
+    directory or package (`"x": "file:./tools/x"`, `link:`, `portal:`, pnpm
+    `workspace:<name>@<range>`, and the same in overrides) is indexed under its key, since
+    the package manager installs it as `node_modules/<key>`; a tarball alias (`packed`) cannot
+    be read, so naming it blocks. `roots` (every `NODE_PATH` the repository sets, every
+    tsconfig `baseUrl`) and `maps` (tsconfig `paths`) are looked up too (`elsewhere`)."""
 
     by_name: Mapping[str, tuple[tuple[str, Mapping[str, Any]], ...]]  # (directory, manifest)
     by_dir: Mapping[str, Mapping[str, Any]]
+    packed: Mapping[str, str] = field(default_factory=dict)  # alias -> tarball path
+    roots: tuple[str, ...] = ()  # NODE_PATH and tsconfig `baseUrl` directories
+    maps: tuple[_PathMap, ...] = ()  # tsconfig `paths`
 
     @staticmethod
-    def read(tree: TreeReader, paths: frozenset[str]) -> _Packages:
+    def read(
+        tree: TreeReader, paths: frozenset[str], *, test_cmd: str | None = None
+    ) -> tuple[_Packages, list[ScanWarning]]:
+        """The index, and the findings reading it raised (a NODE_PATH or a tsconfig the scan
+        cannot read blocks). `test_cmd`, the command the run judges, may set NODE_PATH too."""
         by_name: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
         by_dir: dict[str, Mapping[str, Any]] = {}
         manifests = [
@@ -1633,12 +1743,42 @@ class _Packages:
                 by_dir[posixpath.dirname(path)] = data
                 if isinstance(data.get("name"), str):
                     by_name.setdefault(data["name"], []).append((posixpath.dirname(path), data))
-        return _Packages({n: tuple(e) for n, e in by_name.items()}, by_dir)
+        real = {name: list(entries) for name, entries in by_name.items()}  # aliases never chain
+        packed: dict[str, str] = {}
+        for directory, data in sorted(by_dir.items()):
+            for key, spec in _dependency_specs(data):
+                target = _alias_target(directory, spec)
+                if target is None:
+                    continue
+                kind, value = target
+                if kind == "packed":
+                    packed.setdefault(key, value)
+                    continue
+                aliased = [(value, by_dir.get(value, {}))] if kind == "dir" else real.get(value, [])
+                for entry in aliased:
+                    if all(entry[0] != known for known, _ in by_name.get(key, [])):
+                        by_name.setdefault(key, []).append(entry)
+        settings = _resolution_settings(tree, paths, by_dir, test_cmd)
+        maps, bases, tsconfig_warnings = _tsconfig_maps(
+            tree, paths, settings.projects, settings.base_urls
+        )
+        packages = _Packages(
+            {n: tuple(e) for n, e in by_name.items()},
+            by_dir,
+            packed,
+            tuple(dict.fromkeys([*settings.roots, *bases])),
+            tuple(maps),
+        )
+        return packages, [*settings.warnings, *tsconfig_warnings]
 
     def named(self, spec: str, paths: frozenset[str], *, as_path: bool = False) -> _Entries | None:
         """What a bare name (or with `as_path`, a path through `node_modules/<name>`) loads
         from each repo package of that name; None when there is none."""
         name = _package_of(spec)
+        if name in self.packed:
+            tarball = self.packed[name]
+            reason = f"its code packed in {tarball!r}, which the scan cannot read"
+            return _Entries(missing=(tarball,), reason=reason)
         found = self.by_name.get(name)
         if not found:
             return None
@@ -1663,6 +1803,28 @@ class _Packages:
             elif not target.startswith("#") and (repo := self.named(target, paths)) is not None:
                 out |= repo
         return out
+
+    def elsewhere(self, spec: str, paths: frozenset[str]) -> frozenset[str]:
+        """The tree files a bare name may load through `NODE_PATH` or a tsconfig `baseUrl`
+        (`roots`) and tsconfig `paths` (`maps`) (P2-15i). Every match counts and none is
+        required: each tool that honors them falls back to installed packages, and some
+        (jest's option values, vitest) never use tsconfig names unless a loader such as
+        `tsconfig-paths/register` is in play, which the scan does not track."""
+        candidates = [posixpath.join(root, spec) if root else spec for root in self.roots]
+        for mapped in self.maps:
+            candidates += [
+                posixpath.join(mapped.base, t) if mapped.base else t
+                for t in mapped.candidates(spec)
+            ]
+        out: set[str] = set()
+        for candidate in candidates:
+            target = _inside(candidate)
+            if not target or _is_package_path(target):
+                continue
+            out.update(_existing(target, paths))
+            if (data := self.by_dir.get(target)) is not None:  # a directory with a manifest
+                out.update(_package_entries(target, data, ".", paths, as_path=False).files)
+        return frozenset(out)
 
 
 def _package_entries(
@@ -1774,14 +1936,16 @@ def _repo_package(
     """The repo-package files a bare name loads (`_package_specs`; `#name` through the
     importer's `imports`), or None when it names no package of this repository (node's own
     modules never do). An entry a tool takes that is not in the tree blocks: it is built, so
-    what it loads cannot be read."""
+    what it loads cannot be read. The files the name reaches through `NODE_PATH` or a
+    tsconfig's `baseUrl` / `paths` count too, and never block (`_Packages.elsewhere`)."""
     if text.startswith("node:") or _package_of(text) in _NODE_BUILTINS:
         return None
+    internal = text.startswith("#") and not as_path
+    specs = [text] if as_path or internal else _package_specs(key, text)
     try:
-        if text.startswith("#") and not as_path:
+        if internal:
             found: list[_Entries] = [packages.internal(config, text, paths)]
         else:
-            specs = [text] if as_path else _package_specs(key, text)
             found = [
                 e for s in specs if (e := packages.named(s, paths, as_path=as_path)) is not None
             ]
@@ -1789,6 +1953,8 @@ def _repo_package(
         found, why = [_Entries(missing=(text,))], "an `exports` map nested too deep to read"
     else:
         why = ""
+    if not (as_path or internal):
+        found += [_Entries(extra) for s in specs if (extra := packages.elsewhere(s, paths))]
     if not found:
         return None
     entries = _Entries()
@@ -1797,7 +1963,7 @@ def _repo_package(
     files = tuple(sorted(entries.files))
     if not entries.missing:
         return _Resolved(files)
-    why = why or f"{entries.missing[0]!r} not in the tree (a build output?)"
+    why = why or entries.reason or f"{entries.missing[0]!r} not in the tree (a build output?)"
     message = (
         f"{config}: {key} names {text!r}, code of this repository with {why}; what it "
         "loads is not classified"
@@ -1813,6 +1979,430 @@ def _linked(target: str) -> str | None:
         return None
     rest = parts[len(parts) - parts[::-1].index("node_modules") :]
     return "/".join(rest) if rest else None
+
+
+# ---- dependency aliases (P2-15i)
+
+
+def _dependency_specs(data: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    """(name, spec) for a manifest's dependencies, and for the names its overrides redirect:
+    yarn `resolutions`, npm `overrides` (nested) and pnpm `pnpm.overrides`."""
+    for field_name in _DEPENDENCY_FIELDS:
+        deps = data.get(field_name)
+        if isinstance(deps, dict):
+            yield from (
+                (k, v) for k, v in deps.items() if isinstance(k, str) and isinstance(v, str)
+            )
+    pnpm = data.get("pnpm")
+    for overrides in (
+        data.get("resolutions"),
+        pnpm.get("overrides") if isinstance(pnpm, dict) else None,
+    ):
+        if isinstance(overrides, dict):
+            yield from (
+                (name, v)
+                for k, v in overrides.items()
+                if isinstance(k, str) and isinstance(v, str) and (name := _override_name(k))
+            )
+    yield from _npm_overrides(data.get("overrides"), "", 0)
+
+
+def _npm_overrides(value: Any, parent: str, depth: int) -> Iterator[tuple[str, str]]:
+    """npm's `overrides`: a key names a package, `"."` the one it is nested under."""
+    if not isinstance(value, dict) or depth > MAX_DEPTH:
+        return
+    for key, item in value.items():
+        name = parent if key == "." else _override_name(key) if isinstance(key, str) else ""
+        if not name:
+            continue
+        if isinstance(item, str):
+            yield name, item
+        else:
+            yield from _npm_overrides(item, name, depth + 1)
+
+
+def _override_name(key: str) -> str:
+    """The package an override key redirects: the last of a yarn path (`**/a`, `a/**/b`,
+    `@s/a/@s/b`) or of a pnpm chain (`a>b`), without its version (`b@^1`)."""
+    parts = [p for p in key.split(">")[-1].strip().split("/") if p and p != "**"]
+    if not parts:
+        return ""
+    if len(parts) >= 2 and parts[-2].startswith("@"):
+        return f"{parts[-2]}/{parts[-1].split('@', 1)[0]}"
+    return parts[-1] if parts[-1].startswith("@") else parts[-1].split("@", 1)[0]
+
+
+def _alias_target(directory: str, spec: str) -> tuple[Literal["dir", "packed", "name"], str] | None:
+    """What a dependency spec installs from this repository, declared in `directory`: a
+    directory or a tarball in the tree (`file:`, `link:`, `portal:`, a path after
+    `workspace:`, or a plain relative path, which npm, yarn and pnpm read as a file spec:
+    npm installed `"x": "./tools/x"` as `node_modules/x`), or a package of it by another name
+    (pnpm `workspace:<name>@<range>`). None for a registry, git or URL spec (an `npm:` alias
+    installs from the registry) and for `workspace:*`, which names the package of the key's own
+    name (indexed already)."""
+    spec = spec.strip()
+    if spec.startswith("workspace:"):
+        rest = spec[len("workspace:") :]
+        if not rest.startswith((".", "/")):
+            match = _WORKSPACE_ALIAS.match(rest)
+            return ("name", match.group(1)) if match else None
+        path = rest
+    elif spec.startswith(_LOCAL_PROTOCOLS):
+        path = spec.partition(":")[2]
+    elif spec in (".", "..") or spec.startswith(("./", "../")):
+        path = spec
+    else:
+        return None  # also `/x` and `~/x`: outside the tree
+    if path.startswith("/"):
+        return None  # outside the tree (`file:/opt/x`, `file://...`)
+    target = _inside(posixpath.join(directory, path) if directory else path)
+    if target is None or _is_package_path(target):
+        return None
+    return ("packed" if _PACKED.search(target) else "dir"), target
+
+
+# ---- NODE_PATH (P2-15i)
+
+
+def _dequote(value: str) -> str:
+    """A shell word's text with its quotes removed (`"src":'lib'` -> `src:lib`)."""
+    return re.sub(r"""(["'])(.*?)\1""", r"\2", value)
+
+
+def _env_value(raw: str) -> str:
+    """A `.env` or Makefile value: the quoted text, or the bare text up to a `#` (dotenv ends
+    an unquoted value there, and make starts a comment)."""
+    if raw[:1] in ("'", '"') and (end := raw.find(raw[0], 1)) > 0:
+        return raw[1:end]
+    return raw.split("#", 1)[0].strip()
+
+
+def _setting_entries(name: str, value: str, base: str) -> tuple[list[tuple[int, str]], bool]:
+    """The tree paths a setting's value names, resolved from `base` (where the command runs),
+    each with the index of its `:`-separated entry, and whether every entry could be read. The
+    inherited value (`$NODE_PATH:src`) adds nothing: the sandbox does not set it. `$PWD`,
+    `$INIT_CWD`, `$(pwd)`, `` `pwd` `` and make's `$(CURDIR)` start from `base`; an absolute
+    entry, or one leaving the tree or going into installed packages, names nothing in it."""
+    inherited = re.compile(rf"\A(?:\$\$?(?:{name}|\{{{name}\}})|\$\({name}\))\Z")
+    targets: list[tuple[int, str]] = []
+    readable = True
+    for index, raw in enumerate(value.split(":")):
+        entry = raw.strip()
+        if not entry or inherited.match(entry):
+            continue
+        if (cwd := _CWD_VARIABLE.match(entry)) is not None:
+            entry = "./" + entry[cwd.end() :].lstrip("/")
+        if any(char in entry for char in "$`%"):
+            readable = False
+            continue
+        if entry.startswith("/"):
+            continue
+        target = _inside(posixpath.join(base, entry) if base else entry)
+        if target is not None and not _is_package_path(target):
+            targets.append((index, target))
+    return targets, readable
+
+
+def _moves(text: str, base: str) -> list[str]:
+    """`base`, and every directory a literal `cd`/`pushd` in `text` moves to, from `base` and
+    from the directory the previous one reached (`cd a && cd b`): what follows may run there.
+    A dynamic or absolute target, or `~`, is not followed."""
+    out, current = [base], base
+    for match in _CD_TARGET.finditer(text):
+        target = _dequote(match.group(1))
+        if target.startswith(("-", "/", "~")) or any(char in target for char in "$`%"):
+            continue
+        for start in dict.fromkeys([base, current]):
+            moved = _inside(posixpath.join(start, target) if start else target)
+            if moved is not None:
+                out.append(moved)
+                current = moved
+        if len(out) > MAX_MOVES:
+            break
+    return list(dict.fromkeys(out))[:MAX_MOVES]
+
+
+@dataclass
+class _Settings:
+    """What the repository sets, outside its configs, that changes how a bare name resolves."""
+
+    roots: list[str] = field(default_factory=list)  # NODE_PATH and TS_NODE_BASEURL dirs
+    base_urls: list[str] = field(default_factory=list)  # TS_NODE_BASEURL dirs (for `paths`)
+    projects: list[str] = field(default_factory=list)  # tsconfigs named by setting or flag
+    warnings: list[ScanWarning] = field(default_factory=list)
+
+
+def _resolution_settings(
+    tree: TreeReader,
+    paths: frozenset[str],
+    manifests: Mapping[str, Mapping[str, Any]],
+    test_cmd: str | None,
+) -> _Settings:
+    """Every `NODE_PATH`, `TS_NODE_BASEURL` and `TS_NODE_PROJECT` the repository sets, and
+    every tsconfig a `--project`/`--tsconfig`/`-p` flag names (jest's resolver and node's
+    `require` search `NODE_PATH`: checked with jest 29.7 and mocha 11.8; tsconfig-paths and
+    ts-node read the other two). Read from every package.json script (also inside quoted
+    commands, after `cross-env`, `env` or `export`), resolved from its package and from every
+    literal directory the script `cd`s to; from shell scripts, Makefiles and justfiles, from
+    the root, their directory and where they `cd`; from `.env*` files, from their directory;
+    and from the test command the run judges, from the root. A value the scan cannot read
+    blocks; a file the host cannot read (a symlink, an encrypted `.env`) is only reported.
+    A `NODE_PATH` that a test-named script or the test command sets to a directory holding no
+    tree file blocks too: it is a build output, so what tests
+    load from it cannot be read (`tsc && NODE_PATH=dist mocha`)."""
+    settings = _Settings()
+    reported: set[tuple[str, str]] = set()
+
+    def report(kind: ScanIssue, where: str, key: str, message: str) -> None:
+        if (where, message) not in reported:
+            reported.add((where, message))
+            settings.warnings.append(_warning(kind, where, message, key))
+
+    def take(
+        name: str, value: str, bases: list[str], where: str, what: str, *, tests: bool
+    ) -> None:
+        readable = True
+        by_entry: dict[int, list[str]] = {}  # each entry, from every place it may resolve from
+        for base in bases:
+            resolved, ok = _setting_entries(name, value, base)
+            readable = readable and ok
+            for index, target in resolved:
+                by_entry.setdefault(index, []).append(target)
+        targets = [t for places in by_entry.values() for t in places]
+        if name == "TS_NODE_PROJECT":
+            settings.projects += [
+                p for t in targets for p in (t, f"{t}/tsconfig.json") if p in paths
+            ]
+        else:
+            settings.roots += targets
+        if name == "TS_NODE_BASEURL":
+            settings.base_urls += targets
+        for places in by_entry.values() if tests and name == "NODE_PATH" else []:
+            # an entry blocks only when no place it may resolve from holds a file
+            if all(t and not any(p.startswith(f"{t}/") for p in paths) for t in places):
+                message = (
+                    f"{what} sets NODE_PATH to {places[0]!r}, which holds no file in the tree "
+                    "(a build output?); what tests load from it is not classified"
+                )
+                report(ScanIssue.MISSING, where, name, message)
+        if not readable:
+            message = (
+                f"{what} sets {name} to {value!r}, which cannot be read without running it; "
+                "the names it resolves are not classified"
+            )
+            report(ScanIssue.UNREAD_VALUE, where, name, message)
+
+    def read_words(text: str, bases: list[str], where: str, what: str, *, tests: bool) -> None:
+        for match in _SETTING_WORD.finditer(text):
+            take(match.group(1), _dequote(match.group(2)), bases, where, what, tests=tests)
+        for match in _PROJECT_FLAG.finditer(text):
+            value = _dequote(match.group(1))
+            if any(char in value for char in "$`%") or value.startswith("/"):
+                continue  # a flag's value is read when literal; `-p` is too common to block on
+            for base in bases:
+                target = _inside(posixpath.join(base, value) if base else value)
+                if target:  # a `.json` file, or a directory holding a tsconfig (`cp -p x` is not)
+                    settings.projects += [
+                        p
+                        for p in (
+                            target if target.endswith(".json") else "",
+                            f"{target}/tsconfig.json",
+                        )
+                        if p in paths
+                    ]
+
+    def read_lines(text: str, bases: list[str], where: str, pattern: re.Pattern[str]) -> None:
+        for match in pattern.finditer(text):
+            take(match.group(1), _env_value(match.group(2)), bases, where, where, tests=False)
+
+    def text_of(path: str) -> str:
+        text = tree.read_text(path)
+        if text is None:  # a symlink, or an encrypted or binary file: reported, not blocking
+            message = f"{path}: could not be read; a NODE_PATH or tsconfig it sets is not read"
+            warning = _warning(ScanIssue.UNREADABLE, path, message, "NODE_PATH")
+            settings.warnings.append(replace(warning, blocking=False))  # each file: read once
+        return text or ""
+
+    for directory, data in sorted(manifests.items()):
+        scripts = data.get("scripts")
+        if not isinstance(scripts, dict):
+            continue
+        where = posixpath.join(directory, "package.json") if directory else "package.json"
+        for name, script in sorted((k, v) for k, v in scripts.items() if isinstance(v, str)):
+            tests = _TEST_SCRIPT_NAME.search(name) is not None
+            what = f"{where}: script {name!r}"
+            read_words(script, _moves(script, directory), where, what, tests=tests)
+    for path in sorted(paths):
+        basename = posixpath.basename(path)
+        if _skipped(path) or _is_fixture(path):
+            continue
+        here = posixpath.dirname(path)
+        if _ENV_FILE.match(basename):
+            read_lines(text_of(path), [here], path, _SETTING_LINE)
+        elif _SHELL_FILE.match(basename):
+            text = text_of(path)
+            bases = list(dict.fromkeys([*_moves(text, ""), *_moves(text, here)]))
+            read_words(text, bases, path, path, tests=False)
+            read_lines(text, bases, path, _MAKE_ASSIGNMENT)
+    if test_cmd:
+        read_words(test_cmd, _moves(test_cmd, ""), "", "the test command", tests=True)
+    settings.roots = list(dict.fromkeys(settings.roots))
+    settings.base_urls = list(dict.fromkeys(settings.base_urls))
+    settings.projects = list(dict.fromkeys(settings.projects))
+    return settings
+
+
+# ---- tsconfig `paths` and `baseUrl` (P2-15i)
+
+
+def _strip_trailing_commas(text: str) -> str:
+    """JSON with a comma before a closing `]` or `}` removed outside strings, as TypeScript
+    reads tsconfig files."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == '"':
+            end = i + 1
+            while end < len(text) and text[end] != '"':
+                end += 2 if text[end] == "\\" else 1
+            out.append(text[i : end + 1])
+            i = end + 1
+            continue
+        if char == ",":
+            j = i + 1
+            while j < len(text) and text[j] in " \t\r\n":
+                j += 1
+            if j < len(text) and text[j] in "]}":
+                i += 1
+                continue
+        out.append(char)
+        i += 1
+    return "".join(out)
+
+
+def _read_tsconfig(tree: TreeReader, path: str) -> tuple[Mapping[str, Any], bool]:
+    """A tsconfig's data (empty when it cannot be read), and whether it could not be read
+    while it may set `paths` or `baseUrl` (then a name it maps may be missed): a file the host
+    cannot read as text may, a file that does not parse only when it mentions them."""
+    source = tree.read_text(path)
+    if source is None:
+        return {}, True
+    try:
+        data = json.loads(_strip_trailing_commas(_strip_json_comments(source)))
+    except (ValueError, RecursionError):
+        return {}, _TS_MENTIONS.search(source) is not None
+    return (data if isinstance(data, dict) else {}), False
+
+
+def _extended(here: str, entry: str, paths: frozenset[str]) -> str | None:
+    """The tree file a relative `extends` entry names (`./base`, `../tsconfig.base.json`; a
+    `.json` is added as TypeScript adds it). A package name is not followed (recorded gap)."""
+    if not entry.startswith(("./", "../")):
+        return None
+    target = _inside(posixpath.join(here, entry) if here else entry)
+    if target is None:
+        return None
+    options = [target] if target.endswith(".json") else [target, f"{target}.json"]
+    return next((option for option in options if option in paths), None)
+
+
+_Effective = tuple[Mapping[str, Any] | None, str, str | None]  # (paths, their directory, base)
+
+
+def _tsconfig_maps(
+    tree: TreeReader,
+    paths: frozenset[str],
+    projects: Iterable[str] = (),
+    base_urls: Iterable[str] = (),
+) -> tuple[list[_PathMap], list[str], list[ScanWarning]]:
+    """Every tsconfig/jsconfig `paths` entry and `baseUrl` directory in the tree (and in the
+    tsconfigs `projects` names, whatever their file name), each file read as TypeScript reads
+    it: its own `paths` and `baseUrl`, else those of what it extends (a relative `extends`; in
+    a list, a later entry replaces an earlier one). `paths` resolve from the `baseUrl` in
+    effect; with none, from the directory of the file that sets them (TypeScript) and from the
+    file's own directory (tsconfig-paths 4.2 loaded a root file this way); a `baseUrl` resolves
+    from the file that sets it (checked with tsconfig-paths 4). `base_urls` (`TS_NODE_BASEURL`)
+    replace a file's `baseUrl` in tsconfig-paths, so `paths` resolve from each of them too.
+    Every file counts on its own as well, so a base config's names count from its own
+    directory."""
+    warnings: list[ScanWarning] = []
+    effective: dict[str, _Effective] = {}  # each file is read once: `resolve` memoizes
+
+    def resolve(path: str, stack: frozenset[str]) -> _Effective:
+        if path in effective:
+            return effective[path]
+        data, unreadable = _read_tsconfig(tree, path)
+        if unreadable:
+            message = (
+                f"{path}: a tsconfig that may set `paths` or `baseUrl` could not be read; the "
+                "names it maps are not classified"
+            )
+            warnings.append(_warning(ScanIssue.UNREADABLE, path, message))
+        here = posixpath.dirname(path)
+        options = data.get("compilerOptions")
+        options = options if isinstance(options, dict) else {}
+        extends = data.get("extends")
+        entries = [extends] if isinstance(extends, str) else extends
+        mapping: Mapping[str, Any] | None = None
+        from_dir, base = here, None
+        for entry in entries if isinstance(entries, list) else []:
+            target = _extended(here, entry, paths) if isinstance(entry, str) else None
+            if target is None or target in stack or len(stack) > MAX_DEPTH:
+                continue
+            inherited, inherited_dir, inherited_base = resolve(target, stack | {target})
+            if inherited is not None:
+                mapping, from_dir = inherited, inherited_dir
+            if inherited_base is not None:
+                base = inherited_base
+        if isinstance(options.get("paths"), dict):
+            mapping, from_dir = options["paths"], here
+        if isinstance(own := options.get("baseUrl"), str):
+            base = _inside(posixpath.join(here, own) if here else own)
+            base = _OUTSIDE if base is None else base
+        effective[path] = (mapping, from_dir, base)
+        return effective[path]
+
+    named = sorted(
+        p
+        for p in paths
+        if _TSCONFIG_NAMES.match(posixpath.basename(p)) and not _skipped(p) and not _is_fixture(p)
+    )
+    names = list(dict.fromkeys([*named, *projects]))
+    if len(names) > MAX_CONFIG_FILES:
+        message = f"more than {MAX_CONFIG_FILES} tsconfig files; the rest were not read"
+        warnings.append(_warning(ScanIssue.TOO_MANY, "", message))
+    maps: list[_PathMap] = []
+    bases: list[str] = []
+    env_bases = list(base_urls)
+    for path in names[:MAX_CONFIG_FILES]:
+        mapping, from_dir, base = resolve(path, frozenset({path}))
+        if base is not None and base != _OUTSIDE:
+            bases.append(base)
+        starts = (
+            []
+            if base == _OUTSIDE
+            else [base]
+            if base is not None
+            else [from_dir, posixpath.dirname(path)]
+        )
+        for pattern, targets in (mapping or {}).items():
+            if isinstance(pattern, str) and pattern.count("*") <= 1 and isinstance(targets, list):
+                found = tuple(t for t in targets if isinstance(t, str))
+                for start in dict.fromkeys([*starts, *env_bases]):
+                    maps.append(_PathMap(start, pattern, found))
+    out: list[_PathMap] = []
+    total = 0  # targets, so one pattern with a huge list cannot make every lookup run away
+    for mapped in dict.fromkeys(maps):
+        total += max(1, len(mapped.targets))
+        if total > MAX_PATH_ALIASES:
+            message = (
+                f"more than {MAX_PATH_ALIASES} tsconfig `paths` targets; the rest were not read"
+            )
+            warnings.append(_warning(ScanIssue.TOO_DEEP, "", message))
+            break
+        out.append(mapped)
+    return out, list(dict.fromkeys(bases)), warnings
 
 
 def _code_projects(evaluator: _Evaluator, node: Node, depth: int = 0) -> list[_Value]:
@@ -2891,17 +3481,18 @@ def _runner_by_name(config: str) -> str:
     return "vitest" if _VITEST_NAMES.match(posixpath.basename(config)) else "jest"
 
 
-def setup_files(tree: TreeReader) -> SetupScan:
+def setup_files(tree: TreeReader, *, test_cmd: str | None = None) -> SetupScan:
     """The files jest and vitest configs in `tree` load as test code, and the config modules
-    they load, read without running anything."""
+    they load, read without running anything. `test_cmd`, the command the run judges, is read
+    for a NODE_PATH it sets (P2-15i)."""
     paths = tree.paths()
     queue = [(config, 0) for config in _scanned_configs(paths)]  # (config, hops from a named one)
     seen = {config for config, _ in queue}
     runners: dict[str, set[str]] = {config: {_runner_by_name(config)} for config in seen}
-    warnings: list[ScanWarning] = []
     files: set[str] = set()
     configs: set[str] = set()
-    packages = _Packages.read(tree, paths)
+    packages, package_warnings = _Packages.read(tree, paths, test_cmd=test_cmd)
+    warnings: list[ScanWarning] = list(package_warnings)
     edges: list[tuple[str, str]] = []  # (config, module it follows)
     named_targets: set[str] = set()  # configs a script or a project names: read in full
     module_targets: set[str] = set()  # modules a config loads (preset, import): preset-like
@@ -3229,7 +3820,7 @@ def build_classifier(
     that runner's configs are waived (`waived_by`); nothing else is.
     `ClassifierBuild.blocking` lists what the baseline must stop on (SPEC §11.2)."""
     paths = tree.paths()
-    setup = setup_files(tree)
+    setup = setup_files(tree, test_cmd=test_cmd)
     warnings = list(setup.warnings)
     setup_found = set(setup.files)
     if resolved is not None:

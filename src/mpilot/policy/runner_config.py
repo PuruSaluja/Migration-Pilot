@@ -98,12 +98,16 @@ class ResolvedConfig:
 #: Project options compared between baseline and final run, besides the modules loaded. Not
 #: `testMatch` / `testRegex`: their defaults change between jest majors (30 adds mjs/cjs/mts/
 #: cts), and a narrowed selection already fails (a) and (b) (a P0 test missing from the final
-#: run counts as failing).
+#: run counts as failing). `modulePaths` and `moduleDirectories` decide which file a test's own
+#: import loads (checked with jest 29.7: `moduleDirectories: ['node_modules', 'src']` made a
+#: test's `require('helpers')` load `src/helpers`), so changing them can swap the code under
+#: test for a stub unseen (P2-15i).
 DISCOVERY_KEYS: Final = (
     "rootDir",
     "roots",
     "testPathIgnorePatterns",
     "modulePaths",
+    "moduleDirectories",
     "moduleNameMapper",
 )
 #: How many lines starting with `{` are tried as JSON before the output is refused: junk lines

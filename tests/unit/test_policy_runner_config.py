@@ -217,6 +217,8 @@ def test_a_jest_upgrade_alone_does_not_change_the_comparable_form() -> None:
         ("roots", lambda v: ["/workspace/src"]),
         ("moduleNameMapper", lambda v: [*v, ["^x$", "/workspace/tools/stub.js"]]),
         ("moduleNameMapper", lambda v: [*v, ["\\.css$", "identity-obj-proxy"]]),
+        # a test's own imports resolve through it (checked with jest 29.7: P2-15i)
+        ("moduleDirectories", lambda v: [*v, "src"]),
         ("setupFiles", lambda v: [*v, "/workspace/setup/three.js"]),
         ("setupFiles", lambda v: v[:1]),
     ],
