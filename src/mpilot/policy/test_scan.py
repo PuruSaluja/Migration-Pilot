@@ -487,8 +487,11 @@ _MAKE_ASSIGNMENT: Final = re.compile(
 _TEST_SCRIPT_NAME: Final = re.compile(
     r"(?:^|[:_\-.])(?:tests?|specs?|e2e)(?:$|[:_\-.])", re.IGNORECASE
 )
-#: One command-line argument: quoted, or up to a space or a quote.
-_ARGUMENT: Final = r"""(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|()<>'"`]+)"""
+#: One command-line argument: a quoted part and what is joined to it (`"a"/b`), or bare text up to
+#: a space or a quote (which may close the command around it).
+_ARGUMENT: Final = (
+    r"""(?:(?:"[^"\n]*"|'[^'\n]*')(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|()<>'"`]+)*|[^\s;&|()<>'"`]+)"""
+)
 #: A tsconfig named on a command line (ts-node `--project`/`-P`, tsx `--tsconfig`, `tsc -p`).
 _PROJECT_FLAG: Final = re.compile(
     rf"(?<![\w-])(?:--project|--tsconfig|-[pP])(?:=|[ \t]+)({_ARGUMENT})"
@@ -505,16 +508,19 @@ _CWD_VARIABLE: Final = re.compile(
     r"\A(?:\$\$?(?:PWD|INIT_CWD|\{PWD\}|\{INIT_CWD\})|\$\((?:pwd|PWD|CURDIR|shell pwd)\)|`pwd`"
     r"|\{\{\s*(?:justfile|invocation)_directory\(\)\s*\}\})(?=/|\Z)"
 )
-#: More directories than this from one script's `cd`s are not followed.
+#: More directories than this from one script's `cd`s block when the script sets a module path.
 MAX_MOVES: Final = 32
 #: tsconfig/jsconfig files whose `paths` and `baseUrl` may map a bare name to repo files.
 _TSCONFIG_NAMES: Final = re.compile(
     f"{translate('tsconfig*.json')}|{translate('jsconfig*.json')}", re.IGNORECASE
 )
 _TS_MENTIONS: Final = re.compile(r'"(?:paths|baseUrl)"')
+#: What tells a tsconfig named by a flag from another JSON file.
+_TSCONFIG_KEYS: Final = re.compile(r'"(?:compilerOptions|extends)"')
 #: More tsconfig `paths` patterns than this, over the whole tree, block (too deep to read).
 MAX_PATH_ALIASES: Final = 10_000
-#: More settings and project flags than this, over the whole tree, block.
+#: More settings than this, over the whole tree, block: each `:` entry counts once for every
+#: directory it is resolved from, and so does a flag naming a tsconfig.
 MAX_SETTINGS: Final = 10_000
 #: More `NODE_PATH` / `baseUrl` / `paths` lookups than this in one scan block.
 MAX_LOOKUPS: Final = 5_000_000
@@ -1971,7 +1977,6 @@ def _repo_package(
     tsconfig's `baseUrl` / `paths` count too, and never block (`_Packages.elsewhere`)."""
     if text.startswith("node:") or text in _BUILTIN_SPECIFIERS:
         return None
-    builtin = _package_of(text) in _NODE_BUILTINS  # no package of that name is looked for
     internal = text.startswith("#") and not as_path
     specs = [text] if as_path or internal else _package_specs(key, text)
     try:
@@ -1979,9 +1984,7 @@ def _repo_package(
             found: list[_Entries] = [packages.internal(config, text, paths)]
         else:
             found = [
-                e
-                for s in ([] if builtin else specs)
-                if (e := packages.named(s, paths, as_path=as_path)) is not None
+                e for s in specs if (e := packages.named(s, paths, as_path=as_path)) is not None
             ]
     except _TooMuchError:
         found, why = [_Entries(missing=(text,))], "an `exports` map nested too deep to read"
@@ -2122,46 +2125,84 @@ def _assigned(raw: str, *, just: bool = False) -> str:
 def _setting_words(text: str) -> Iterator[tuple[str, str]]:
     """(name, value) for each setting a shell text makes, value unquoted. Read line by line in one
     pass, keeping track of quotes: a setting inside a quoted command (`sh -c 'NODE_PATH=src x'`)
-    or argument (`export "NODE_PATH=src"`) ends at that quote. A comment is not read."""
+    or argument (`export "NODE_PATH=src"`) ends at that quote. A quote may have opened on an
+    earlier line, so the state can be wrong: a value whose end is not certain is returned with a
+    character that cannot be read, never cut short, and a `#` starts a comment only when nothing
+    before it on the line opens a quote or a substitution."""
     for line in text.split("\n"):
         if _SETTING_NAME.search(line) is None:
             continue
-        quote, i = "", 0
+        quote, i, plain = "", 0, True
         while i < len(line):
             char = line[i]
             if (match := _SETTING_NAME.match(line, i)) is not None:
-                value, i = _word_value(line, match.end(), quote)
+                before = line[match.start() - 1] if match.start() else ""
+                around = before if before in ("'", '"') else quote  # `"env 'NODE_PATH=src' x"`
+                value, i = _word_value(line, match.end(), around)
+                command = before in (" ", "\t", ";", "&", "|", "(")
+                if not value and command and around and line[i : i + 1] == around:
+                    value = around  # `x" && NODE_PATH="`: an opening quote as likely as a closing
                 yield match.group(1), value
                 continue
-            if char == "\\":
+            if char == "\\" and quote != "'":
                 i += 2
                 continue
             if char in "'\"":
                 quote = char if not quote else "" if quote == char else quote
-            elif char == "#" and not quote and (i == 0 or line[i - 1] in " \t;"):
+            elif char == "#" and plain and (i == 0 or line[i - 1] in " \t;"):
                 break
+            plain = plain and char not in "'\"`" and not line.startswith("$(", i)
             i += 1
 
 
-def _word_value(line: str, i: int, quote: str) -> tuple[str, int]:
-    """The rest of the shell word at `i`, unquoted, and where it ends; `quote` is the one already
-    open. `$(...)`, `${...}`, backticks and just's `{{...}}` are kept whole (one that does not
-    close takes the rest of the line)."""
+def _ends_word(line: str, i: int) -> bool:
+    """Whether a quote just before `i` can close a word there: past any quotes that follow (they
+    may close outer commands), nothing more is joined (`'NODE_PATH='"$DIR"` goes on)."""
+    while i < len(line) and line[i] in "'\"\\":
+        i += 1
+    return i >= len(line) or line[i].isspace() or line[i] in ";&|()<>"
+
+
+def _word_value(line: str, start: int, quote: str) -> tuple[str, int]:
+    """The rest of the shell word at `start`, unquoted, and where it ends; `quote` is the one
+    already open. `$(...)`, `${...}`, backticks and just's `{{...}}` are kept whole (one that does
+    not close takes the rest of the line). Where the word's end is not certain (a quote that does
+    not close, a closing quote with more joined to it, a line continued with `\\`), the character
+    is kept, which makes the value unreadable."""
     out: list[str] = []
+    i = start
+    outer = -1  # where the open quote is next seen, looked up again only once passed
     while i < len(line):
         char = line[i]
-        if char == quote or char.isspace() or char in ";&|()<>":
+        if char.isspace() or char in ";&|()<>":
+            break
+        if char == quote:
+            if not _ends_word(line, i + 1):
+                out.append(char)
             break
         if char == "\\":
-            if quote and line[i + 1 : i + 2] == quote:
-                break  # an escaped quote closing a command nested in this one
-            out.append(line[i + 1 : i + 2])
+            if quote and line[i + 1 : i + 2] == quote:  # a command nested in this one
+                if i > start:  # `\"NODE_PATH=src\"`: it closes there
+                    if not _ends_word(line, i + 2):
+                        out.append(quote)
+                    break
+                end = line.find(char + quote, i + 2)  # `NODE_PATH=\"src\"`: it opens there
+                if end < 0:
+                    out.append(quote)
+                    break
+                out.append(line[i + 2 : end])
+                i = end + 2
+                continue
+            out.append(line[i + 1 : i + 2] or char)
             i += 2
             continue
         if char in "'\"":
             end = line.find(char, i + 1)
-            outer = line.find(quote, i + 1) if quote else -1
-            if end < 0 or 0 <= outer < end:
+            if quote and outer <= i:
+                outer = line.find(quote, i + 1)
+                outer = len(line) if outer < 0 else outer
+            if end < 0 or (quote and outer < end):
+                out.append(char)
                 break
             out.append(line[i + 1 : end])
             i = end + 1
@@ -2218,7 +2259,7 @@ def _setting_entries(name: str, value: str, base: str) -> tuple[list[tuple[int, 
             continue
         if (cwd := _CWD_VARIABLE.match(entry)) is not None:
             entry = "./" + entry[cwd.end() :].lstrip("/")
-        if "{{" in entry or any(char in entry for char in "$`%'\""):
+        if "{{" in entry or any(char in entry for char in "$`%'\"\\"):
             readable = False
             continue
         if entry.startswith("/"):
@@ -2229,11 +2270,12 @@ def _setting_entries(name: str, value: str, base: str) -> tuple[list[tuple[int, 
     return targets, readable
 
 
-def _moves(text: str, base: str) -> list[str]:
+def _moves(text: str, base: str) -> tuple[list[str], bool]:
     """`base`, and every directory a literal `cd`/`pushd` in `text` moves to, from `base` and
     from the directory the previous one reached (`cd a && cd b`): what follows may run there.
-    A dynamic or absolute target, or `~`, is not followed."""
-    out, current = [base], base
+    A dynamic or absolute target, or `~`, is not followed. Also whether all were followed (at
+    most MAX_MOVES)."""
+    out, current = {base: None}, base  # in order, each once
     for match in _CD_TARGET.finditer(text):
         target = _dequote(match.group(1))
         if target.startswith(("-", "/", "~")) or any(char in target for char in "$`%"):
@@ -2241,11 +2283,11 @@ def _moves(text: str, base: str) -> list[str]:
         for start in dict.fromkeys([base, current]):
             moved = _inside(posixpath.join(start, target) if start else target)
             if moved is not None:
-                out.append(moved)
+                out[moved] = None
                 current = moved
         if len(out) > MAX_MOVES:
-            break
-    return list(dict.fromkeys(out))[:MAX_MOVES]
+            return list(out)[:MAX_MOVES], False
+    return list(out), True
 
 
 @dataclass
@@ -2282,9 +2324,9 @@ def _resolution_settings(
     reported: set[tuple[str, str]] = set()
     count = 0
 
-    def too_many() -> bool:
+    def too_many(cost: int) -> bool:
         nonlocal count
-        count += 1
+        count += cost
         if count > MAX_SETTINGS:
             message = f"more than {MAX_SETTINGS} module settings; the rest were not read"
             report(ScanIssue.TOO_DEEP, "", "NODE_PATH", message)
@@ -2329,34 +2371,41 @@ def _resolution_settings(
             )
             report(ScanIssue.UNREAD_VALUE, where, name, message)
 
+    def bases_of(text: str, starts: list[str], where: str, what: str) -> list[str]:
+        found = [_moves(text, start) for start in starts]
+        if not all(followed for _, followed in found) and _SETTING_NAME.search(text):
+            message = (
+                f"{what} moves through more than {MAX_MOVES} directories; not all were followed"
+            )
+            report(ScanIssue.TOO_DEEP, where, "NODE_PATH", message)
+        return list(dict.fromkeys(base for bases, _ in found for base in bases))
+
     def read_words(text: str, bases: list[str], where: str, what: str, *, tests: bool) -> None:
         for name, value in _setting_words(text):
-            if too_many():
+            if too_many((value.count(":") + 1) * len(bases)):
                 return
             take(name, value, bases, where, what, tests=tests)
         for value in dict.fromkeys(_dequote(m.group(1)) for m in _PROJECT_FLAG.finditer(text)):
-            if too_many():
-                return
             if any(char in value for char in "$`%") or value.startswith("/"):
                 continue  # a flag's value is read when literal; `-p` is too common to block on
             for base in bases:
                 target = _inside(posixpath.join(base, value) if base else value)
-                if target and f"{target}/tsconfig.json" in paths:
-                    settings.projects.append(f"{target}/tsconfig.json")
-                elif (
-                    target
-                    and target.endswith(".json")
-                    and target in paths  # and a tsconfig, not the file of `cp -p data.json x`
-                    and '"compilerOptions"' in (tree.read_text(target) or "")
-                ):
-                    settings.projects.append(target)
+                named = [f"{target}/tsconfig.json", target or ""]
+                project = next((p for p in named if p.endswith(".json") and p in paths), None)
+                if project is None:
+                    continue
+                if too_many(1):
+                    return
+                source = tree.read_text(project)  # None: `_tsconfig_maps` reports it
+                if source is None or _TSCONFIG_KEYS.search(source):  # not `cp -p data.json x`
+                    settings.projects.append(project)
 
     def read_lines(text: str, bases: list[str], where: str, pattern: re.Pattern[str]) -> None:
         just = _JUST_FILE.match(posixpath.basename(where)) is not None
         for match in pattern.finditer(text):
-            if too_many():
-                return
             value = _assigned(match.group(2), just=just)
+            if too_many((value.count(":") + 1) * len(bases)):
+                return
             take(match.group(1), value, bases, where, where, tests=False)
 
     def text_of(path: str) -> str:
@@ -2375,7 +2424,8 @@ def _resolution_settings(
         for name, script in sorted((k, v) for k, v in scripts.items() if isinstance(v, str)):
             tests = _TEST_SCRIPT_NAME.search(name) is not None
             what = f"{where}: script {name!r}"
-            read_words(script, _moves(script, directory), where, what, tests=tests)
+            bases = bases_of(script, [directory], where, what)
+            read_words(script, bases, where, what, tests=tests)
     for path in sorted(paths):
         basename = posixpath.basename(path)
         if _skipped(path) or _is_fixture(path):
@@ -2385,11 +2435,12 @@ def _resolution_settings(
             read_lines(text_of(path), [here], path, _SETTING_LINE)
         elif _SHELL_FILE.match(basename):
             text = text_of(path)
-            bases = list(dict.fromkeys([*_moves(text, ""), *_moves(text, here)]))
+            bases = bases_of(text, ["", here], path, path)
             read_words(text, bases, path, path, tests=False)
             read_lines(text, bases, path, _MAKE_ASSIGNMENT)
     if test_cmd:
-        read_words(test_cmd, _moves(test_cmd, ""), "", "the test command", tests=True)
+        what = "the test command"
+        read_words(test_cmd, bases_of(test_cmd, [""], "", what), "", what, tests=True)
     settings.roots = list(dict.fromkeys(settings.roots))
     settings.base_urls = list(dict.fromkeys(settings.base_urls))
     settings.projects = list(dict.fromkeys(settings.projects))
@@ -2534,13 +2585,14 @@ def _tsconfig_maps(
     out: list[_PathMap] = []
     total = 0  # declared targets, so one pattern with a huge list counts for what it is
     for mapping, places in mappings.values():
+        shared = tuple(places)  # by the mapping's patterns
         for pattern, targets in mapping.items():
             if not isinstance(targets, list) or pattern.count("*") > 1:
                 continue
             found = tuple(target for target in targets if isinstance(target, str))
             total += max(1, len(found))
             if total <= MAX_PATH_ALIASES:
-                out.append(_PathMap(tuple(places), pattern, found))
+                out.append(_PathMap(shared, pattern, found))
     if total > MAX_PATH_ALIASES:
         message = f"more than {MAX_PATH_ALIASES} tsconfig `paths` targets; the rest were not read"
         warnings.append(_warning(ScanIssue.TOO_DEEP, "", message))
