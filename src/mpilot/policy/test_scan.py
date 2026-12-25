@@ -273,6 +273,14 @@ _PM_ELSEWHERE: Final = frozenset(
 )
 #: Package-manager commands that run a package's binary (`pnpm exec jest`).
 _PM_BINARIES: Final = frozenset({"exec", "dlx", "x"})
+#: Package-manager options that take no value and change nothing about what runs.
+_PM_QUIET: Final = frozenset({"-s", "--silent", "--if-present"})
+#: The package manager's own commands that run a script under another name, or in every package:
+#: not followed. (`yarn it` and `npm run it` are scripts named `it`.)
+_PM_OTHER_FORMS: Final[Mapping[str, frozenset[str]]] = {
+    "npm": frozenset({"it", "install-test", "cit", "sit", "install-ci-test", "clean-install-test"}),
+    "pnpm": frozenset({"it", "install-test", "recursive", "multi", "m"}),
+}
 #: `NAME=value` before a command, or as a wrapper's argument.
 _ASSIGNMENT: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 #: Commands that run the command given after their own options and variables.
@@ -438,6 +446,7 @@ MAX_VALUES: Final = 1000
 MAX_DEPTH: Final = 32
 #: How node resolves a name without an extension, in order.
 EXTENSIONS: Final = (".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".mts", ".cts", ".json")
+_BOM: Final = "\ufeff"  # npm and TypeScript read a JSON file that starts with one
 _SKIP_DIRS: Final = frozenset({"node_modules"})
 #: The TypeScript sources an ESM import of an emitted file may name (`./shared.js` for
 #: `shared.ts`), which vite and ts-node resolve.
@@ -652,7 +661,8 @@ class _Found:
     """What one config file sets."""
 
     values: list[tuple[str, _Value]] = field(default_factory=list)  # setup options
-    roots: list[_Value] = field(default_factory=list)
+    #: (value, whether it is the exported config's own rather than a project's)
+    roots: list[tuple[_Value, bool]] = field(default_factory=list)
     follows: list[tuple[str, _Value]] = field(default_factory=list)  # preset / imports
     mentions: list[str] = field(default_factory=list)  # setup options used but not read
     bare: list[str] = field(default_factory=list)  # modules imported by package name
@@ -664,6 +674,10 @@ class _Found:
     script_values: list[tuple[str, str, str | None]] = field(default_factory=list)
     #: (flag, why) for script options the scan cannot place: they block
     script_blocks: list[tuple[str, str]] = field(default_factory=list)
+    #: whether it sets `projects`: an inline project's plain `rootDir` is not the config's
+    has_projects: bool = False
+    #: other vite configs whose default export this one is built from, by specifier
+    vite_bases: list[str] = field(default_factory=list)
     #: a package.json's `mocha` key, read after the walk (`_scan_mocha`)
     mocha_section: Any = None
 
@@ -675,8 +689,8 @@ class _Found:
         self.values.extend((key, v) for v in values)
         self._check()
 
-    def add_root(self, values: list[_Value]) -> None:
-        self.roots.extend(values)
+    def add_root(self, values: list[_Value], *, own: bool = True) -> None:
+        self.roots.extend((value, own) for value in values)
         self._check()
 
     def add_follow(self, key: str, values: list[_Value]) -> None:
@@ -709,7 +723,8 @@ def _from_json(data: Any, found: _Found, depth: int = 0) -> None:
                 found.add(key, _reporter_names(value))
             elif key in ROOT_KEYS:
                 found.add_root(
-                    [_Name(value) if isinstance(value, str) else _Unread(json.dumps(value)[:60])]
+                    [_Name(value) if isinstance(value, str) else _Unread(json.dumps(value)[:60])],
+                    own=depth == 0,
                 )
             elif key in PROJECT_KEYS:
                 _json_projects(key, value, found, depth + 1)
@@ -732,6 +747,7 @@ def _reporter_names(value: Any) -> list[_Value]:
 def _json_projects(key: str, value: Any, found: _Found, depth: int) -> None:
     """`projects` / `extends` entries: a path or glob names config files, an inline object is
     a config of its own (read in place), `true`/`false` names nothing."""
+    found.has_projects = found.has_projects or key == "projects"
     for item in value if isinstance(value, list) else [value]:
         if isinstance(item, str):
             found.add_project(key, [_Name(item)])
@@ -807,11 +823,24 @@ def _unwrap(words: list[str]) -> tuple[list[str], bool]:
         words = words[start:]
 
 
+def _other_form(words: list[str]) -> bool:
+    """Whether a package-manager command is one of `_PM_OTHER_FORMS`."""
+    command = next((w for w in words[1:] if w not in _PM_QUIET), None)
+    return command in _PM_OTHER_FORMS.get(words[0], frozenset())
+
+
 def _called_script(words: list[str]) -> tuple[str, int] | None:
     """The script a package-manager command (`words[0]`) runs and the position after its
-    name: `npm test`, `npm run x`, `pnpm x`, `yarn run x`. None when an option comes first."""
+    name: `npm test`, `npm run -s x`, `pnpm x`, `yarn run x`. None when another option comes
+    first."""
     i = 1
+    while i < len(words) and words[i] in _PM_QUIET:
+        i += 1
+    if _other_form(words):
+        return None
     if i < len(words) and words[i] in ("run", "run-script"):
+        i += 1
+    while i < len(words) and words[i] in _PM_QUIET:
         i += 1
     if i >= len(words) or words[i].startswith("-"):
         return None
@@ -1211,7 +1240,7 @@ class _Scripts:
             return {_MOVES}
         called = _called_script(words)
         if called is None:
-            return set()
+            return {_MOVES} if _other_form(words) else set()
         name, after = called
         if name in _PM_BINARIES:
             rest = _binary_command(words[after:])
@@ -1442,6 +1471,26 @@ def _root_name(node: Node | None) -> str | None:
     return _text(node) if node is not None and node.type == "identifier" else None
 
 
+#: `path.join`, `join`, `path.posix.join`, `require('node:path').join`, and the same for others.
+_PATH_CALL: Final = re.compile(
+    r"""(?:(?:path|require\(\s*['"](?:node:)?path['"]\s*\))\.(?:posix\.)?)?(join|resolve|dirname)"""
+)
+_PATH_MODULES: Final = frozenset(
+    {"path", "node:path", "path/posix", "node:path/posix", "pathe", "upath"}
+)
+#: No real path is longer (Linux's PATH_MAX).
+MAX_PATH_LENGTH: Final = 4096
+#: How a config names its own file, spaces removed.
+_THIS_FILE: Final = frozenset(
+    {
+        "__filename",
+        "import.meta.filename",
+        "fileURLToPath(import.meta.url)",
+        "url.fileURLToPath(import.meta.url)",
+    }
+)
+
+
 class _Evaluator:
     """Reads the few value shapes a config can hold without being run. Constants are
     memoized and cycle-checked; depth and the number of values are capped."""
@@ -1449,11 +1498,25 @@ class _Evaluator:
     def __init__(self, root: Node) -> None:
         self.memo: dict[str, list[_Value]] = {}
         self.resolving: set[str] = set()
+        self.origin: dict[str, str] = {}  # imported or required names -> the module
+        self.uses: dict[str, list[Node]] = {}  # every mention of a name, for `escapes`
+        self.kept: dict[str, bool] = {}  # names, by `escapes`
+        self.returned: dict[tuple[int, int], list[Node] | None] = {}
+        self.unseen: dict[tuple[int, int], bool] = {}
+        self.reading: dict[tuple[int, int], bool] = {}
+        self.strict = False  # a vite config: what it imports is not followed
+        self.steps = 0  # values read for `projects`, so a fan-out cannot run away
+        self.elsewhere: dict[str, bool] = {}  # names, by `_built_elsewhere`
+        self.vite_bases: dict[str, str] = {}  # names holding another vite config's default export
+        self.used_bases: set[str] = set()  # those the exported config is built from
         declared: dict[str, list[Node | None]] = {}  # name -> value of each declaration
         changed: set[str] = set()
         for node in _walk(root):
+            if node.type in ("identifier", "shorthand_property_identifier"):
+                self.uses.setdefault(_text(node), []).append(node)
             if node.type == "variable_declarator":
                 name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
+                module = _imported(value) if value and value.type == "call_expression" else None
                 if name is not None and name.type == "identifier":
                     parent = node.parent
                     is_const = (
@@ -1462,6 +1525,21 @@ class _Evaluator:
                         and _text(parent.children[0]) == "const"
                     )
                     declared.setdefault(_text(name), []).append(value if is_const else None)
+                    if module is not None:
+                        self.origin[_text(name)] = module
+                else:
+                    for bound in _bound(name):
+                        declared.setdefault(bound, []).append(None)
+                        if module is not None:
+                            self.origin[bound] = module
+            elif node.type == "import_statement":
+                for bound in _import_names(node):
+                    declared.setdefault(bound, []).append(None)
+                    self.origin[bound] = _imported(node) or "."  # unknown: not a package
+            elif node.type == "function_declaration":
+                declared.setdefault(_text(node.child_by_field_name("name") or node), []).append(
+                    node
+                )
             elif node.type in ("assignment_expression", "augmented_assignment_expression"):
                 if (target := _root_name(node.child_by_field_name("left"))) is not None:
                     changed.add(target)
@@ -1482,6 +1560,18 @@ class _Evaluator:
                     )
                     if (target := _root_name(first)) is not None:
                         changed.add(target)
+            for part in ("parameters", "parameter"):  # they hide a constant of the name
+                for bound in _bound(node.child_by_field_name(part)):
+                    declared.setdefault(bound, []).append(None)
+            if node.type == "for_in_statement":
+                for bound in _bound(node.child_by_field_name("left")):
+                    declared.setdefault(bound, []).append(None)
+            elif node.type == "class_declaration":
+                declared.setdefault(_text(node.child_by_field_name("name") or node), []).append(
+                    None
+                )
+        self.declared = declared
+        self.changed = changed
         #: Only a name declared once, with `const`, and never assigned to or changed in place
         #: (a shadowed name, a `let`, a `push`) is read: anything else needs the config to run.
         self.constants: dict[str, Node] = {
@@ -1534,6 +1624,28 @@ class _Evaluator:
                 return [_Here(".")]
         return [self._unread(node)]
 
+    def is_from(self, name: str, modules: frozenset[str]) -> bool:
+        """Whether `name` is what `modules` export, not something of the file's or of another
+        module's. A name the file does not declare at all is taken for what it looks like."""
+        declarations = self.declared.get(name, [])
+        return not declarations or (len(declarations) == 1 and self.origin.get(name) in modules)
+
+    def is_helper(self, function: str) -> bool:
+        """Whether `defineConfig` and the like is a package's (it returns its argument), and
+        `mergeConfig` vite's own, not a function of this repository."""
+        name = function.split(".", 1)[0]
+        if function.rsplit(".", 1)[-1] == "mergeConfig":
+            return self.is_from(name, _VITE_MODULES | {"vitest/node"})
+        declarations = self.declared.get(name, [])
+        module = self.origin.get(name, ".")
+        return not declarations or (len(declarations) == 1 and not module.startswith("."))
+
+    def count(self) -> None:
+        """One more step reading `projects`; past the cap it is too much to read."""
+        self.steps += 1
+        if self.steps > MAX_VALUES:
+            raise _TooMuchError(f"more than {MAX_VALUES} steps in `projects`")
+
     def _constant(self, node: Node, depth: int) -> list[_Value]:
         name = _text(node)
         if name in self.memo:
@@ -1561,24 +1673,40 @@ class _Evaluator:
         params = [a for a in args.named_children if a.type != "comment"]
         if name in ("require.resolve", "fileURLToPath", "url.fileURLToPath") and len(params) == 1:
             return self.values(params[0], depth + 1)
-        if name in (
-            "path.resolve",
-            "path.join",
-            "resolve",
-            "join",
-            "path.posix.join",
-            "path.posix.resolve",
-        ):
-            here = (
-                bool(params) and params[0].type == "identifier" and _text(params[0]) == "__dirname"
-            )
-            parts = [_string(p) for p in (params[1:] if here else params)]
-            if here and not parts:
+        if name == "import.meta.resolve" and len(params) == 1:
+            literal = _string(params[0])
+            if literal is not None:  # relative to the file, else a package
+                return [_Here(literal) if literal.startswith(".") else _Name(literal)]
+        call = _PATH_CALL.fullmatch(name)
+        if call is not None and not name.startswith("require"):
+            call = call if self.is_from(name.split(".", 1)[0], _PATH_MODULES) else None
+        if call is not None and call[1] == "dirname" and len(params) == 1:
+            if "".join(_text(params[0]).split()) in _THIS_FILE:
                 return [_Here(".")]
-            if parts and all(p is not None for p in parts):
-                joined = posixpath.join(*[p for p in parts if p is not None])
-                return [_Here(joined) if here else _Name(joined)]
+        elif call is not None and call[1] in ("join", "resolve") and params:
+            return self._joined(node, params, depth, absolute=call[1] == "resolve")
         return [self._unread(node)]
+
+    def _joined(
+        self, node: Node, params: list[Node], depth: int, *, absolute: bool
+    ) -> list[_Value]:
+        """`path.join(...)` / `path.resolve(...)` of parts that each read as one name; the first
+        may be relative to the file (`__dirname`, a constant built from it)."""
+        parts = [self.values(param, depth + 1) for param in params]
+        first = parts[0][0] if parts[0] else None
+        if any(len(part) != 1 for part in parts) or isinstance(first, _Unread) or first is None:
+            return [self._unread(node)]
+        names = [part[0].text for part in parts[1:] if isinstance(part[0], _Name)]
+        if len(names) != len(parts) - 1:
+            return [self._unread(node)]
+        if not absolute:  # only `resolve` starts again at an absolute part
+            names = [name.lstrip("/") for name in names]
+        if len(first.text) + sum(map(len, names)) > MAX_PATH_LENGTH:  # `a = join(b, b)` doubles
+            raise _TooMuchError(f"a path longer than {MAX_PATH_LENGTH}")
+        joined = posixpath.join(first.text, *names)
+        return [
+            _Here(joined.removeprefix("./") or ".") if isinstance(first, _Here) else _Name(joined)
+        ]
 
     def _new_url(self, node: Node) -> list[_Value]:
         ctor, args = node.child_by_field_name("constructor"), node.child_by_field_name("arguments")
@@ -1592,6 +1720,50 @@ class _Evaluator:
         ):
             return [_Here(literal)]
         return [self._unread(node)]
+
+
+def _bound(pattern: Node | None) -> list[str]:
+    """The names a declaration's pattern binds (`{ a, b: [c], ...d }`), not the default values
+    in it."""
+    out: list[str] = []
+    stack = [pattern] if pattern is not None else []
+    while stack:
+        node = stack.pop()
+        if node.type in ("identifier", "shorthand_property_identifier_pattern"):
+            out.append(_text(node))
+        elif (part := _BINDING_PARTS.get(node.type)) is not None:
+            child = node.child_by_field_name(part)
+            stack.extend([child] if child is not None else [])
+        elif node.type in _BINDING_GROUPS:
+            stack.extend(node.named_children)
+    return out
+
+
+#: Pattern nodes that bind one of their parts, and those that bind all of them.
+_BINDING_PARTS: Final[Mapping[str, str]] = {
+    "assignment_pattern": "left",
+    "object_assignment_pattern": "left",
+    "pair_pattern": "value",
+    "required_parameter": "pattern",
+    "optional_parameter": "pattern",
+}
+_BINDING_GROUPS: Final = frozenset(
+    {"object_pattern", "array_pattern", "formal_parameters", "rest_pattern"}
+)
+
+
+def _import_names(node: Node) -> list[str]:
+    """The names an `import` statement declares."""
+    out: list[str] = []
+    for child in _walk(node):
+        if child.type == "import_require_clause":  # TypeScript's `import x = require('y')`
+            out.extend(_text(c) for c in child.children if c.type == "identifier")
+        elif child.type == "import_specifier":
+            name = child.child_by_field_name("alias") or child.child_by_field_name("name")
+            out.append(_text(name or child))
+        elif child.type in ("import_clause", "namespace_import"):
+            out.extend(_text(c) for c in child.children if c.type == "identifier")
+    return out
 
 
 def _import_argument(node: Node) -> Node | None:
@@ -1615,6 +1787,34 @@ def _imported(node: Node) -> str | None:
         if len(params) == 1:
             return _string(params[0])
     return None
+
+
+def _changes_exports(node: Node) -> bool:
+    """Whether `node` is a use of a CommonJS config's `module.exports` (or `exports.default`)
+    that may change what it exports: anything but the assignment that exports it, and setting
+    or reading an option the scan does not read (`module.exports.base = '/'`)."""
+    if node.type != "member_expression":
+        return False
+    owner, prop = node.child_by_field_name("object"), node.child_by_field_name("property")
+    if owner is None or prop is None or owner.type != "identifier":
+        return False
+    if (_text(owner), _text(prop)) not in (("module", "exports"), ("exports", "default")):
+        return False
+    outer, user = _outer(node)
+    if user is not None and user.type == "member_expression":
+        name = _text(user.child_by_field_name("property") or user)
+        holder = _outer(user)[1]
+        called = holder is not None and holder.child_by_field_name("function") is not None
+        if name != "default":
+            return name in _HELD_KEYS or called
+        outer, user = _outer(user)
+    exports = user is not None and _default_export(user) is not None
+    return not (exports and user is not None and user.child_by_field_name("left") == outer)
+
+
+def _type_only(node: Node) -> bool:
+    """`import type ... from 'x'` / `export type ... from 'x'`: nothing is loaded."""
+    return any(child.type == "type" for child in node.children)
 
 
 def _member_name(node: Node | None) -> Node | None:
@@ -1761,7 +1961,7 @@ class _Packages:
         for path in manifests[:MAX_CONFIG_FILES]:  # past it the walk blocks (too many)
             source = tree.read_text(path)
             try:
-                data = json.loads(source) if source is not None else None
+                data = json.loads(source.removeprefix(_BOM)) if source is not None else None
             except (ValueError, RecursionError):
                 continue  # the walk reports it unreadable
             if isinstance(data, dict):
@@ -1951,6 +2151,8 @@ def _package_specs(key: str, text: str) -> list[str]:
     if kind == PRESET_KEY:
         return [f"{text}/jest-preset"]
     if kind in ("testEnvironment", "jest-environment"):
+        if text == "node":  # jest depends on this one, so the name alone is never reached
+            return ["jest-environment-node"]
         return [f"jest-environment-{text}", text]
     if kind == "runner":
         return [f"jest-runner-{text}", text]
@@ -2484,7 +2686,8 @@ def _read_tsconfig(tree: TreeReader, path: str) -> tuple[Mapping[str, Any], bool
     if source is None:
         return {}, True
     try:
-        data = json.loads(_strip_trailing_commas(_strip_json_comments(source)))
+        text = _strip_json_comments(source.removeprefix(_BOM))
+        data = json.loads(_strip_trailing_commas(text))
     except (ValueError, RecursionError):
         return {}, _TS_MENTIONS.search(source) is not None
     return (data if isinstance(data, dict) else {}), False
@@ -2599,29 +2802,127 @@ def _tsconfig_maps(
     return out, list(dict.fromkeys(bases)), warnings
 
 
-def _code_projects(evaluator: _Evaluator, node: Node, depth: int = 0) -> list[_Value]:
+def _code_projects(
+    evaluator: _Evaluator, node: Node, depth: int = 0, *, whole: bool = False
+) -> list[_Value]:
     """The config files a `projects` / `extends` value or a workspace array names: inline
     objects are configs of their own (their options are read in place) and booleans name
-    nothing; a constant is followed; anything else must be readable as a path."""
+    nothing; a constant is followed, and so is what a function of the file returns, called
+    (`getProjects()`) or mapped over a list; anything else must be readable as a path. With
+    `whole` (in a vite config, whose imports are not followed, and for what a function returns)
+    an object must be written out: what it spreads, and its `test`, may not come from elsewhere."""
+    whole = whole or evaluator.strict
     if depth > MAX_DEPTH:
         raise _TooMuchError(f"nested deeper than {MAX_DEPTH}")
-    if node.type in ("object", "true", "false", "comment"):
+    evaluator.count()
+    node = _unwrapped(node) or node
+    if node.type == "object":
+        return [evaluator._unread(node)] if whole and _holds_unseen(node, evaluator) else []
+    if node.type in ("true", "false", "comment"):
         return []
     if node.type == "array":
         out: list[_Value] = []
         for child in node.named_children:
-            out.extend(_code_projects(evaluator, child, depth + 1))
+            out.extend(_code_projects(evaluator, child, depth + 1, whole=whole))
         return out
     if node.type == "call_expression":  # defineProject({...}), defineConfig({...})
         fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
         params = [a for a in args.named_children if a.type != "comment"] if args else []
-        if fn is not None and _text(fn) in _DEFINE_CALLS and len(params) == 1:
-            return _code_projects(evaluator, params[0], depth + 1)
+        name = _text(fn) if fn is not None else ""
+        if name in _DEFINE_CALLS and len(params) == 1 and evaluator.is_helper(name):
+            return _code_projects(evaluator, params[0], depth + 1, whole=whole)
+        prop = fn.child_by_field_name("property") if fn is not None else None
+        if prop is not None and _text(prop) == "map" and params:
+            fn = params[0]  # what it takes from the list is a parameter: not readable
+        if (returned := _returned(evaluator, fn)) is not None:
+            return [
+                v for r in returned for v in _code_projects(evaluator, r, depth + 1, whole=True)
+            ]
     if node.type in ("identifier", "shorthand_property_identifier") and (
         target := evaluator.constants.get(_text(node))
     ):
-        return _code_projects(evaluator, target, depth + 1)
+        if whole and _escapes(evaluator, _text(node)):
+            return [evaluator._unread(node)]
+        return _code_projects(evaluator, target, depth + 1, whole=whole)
     return evaluator.values(node, depth)
+
+
+def _holds_unseen(project: Node, evaluator: _Evaluator) -> bool:
+    """Whether a project object written in the file takes options from what the scan does not
+    see: a spread of anything but the file's own objects, a key it computes, or a `test` or a
+    `browser` (whose instances have setup files too) built elsewhere."""
+    key = _span(project)
+    if key not in evaluator.unseen:
+        evaluator.unseen[key] = any(_is_unseen(node, evaluator) for node in _walk(project))
+    return evaluator.unseen[key]
+
+
+def _is_unseen(node: Node, evaluator: _Evaluator) -> bool:
+    if node.type == "object":
+        spread = any(c.type == "spread_element" for c in node.children)
+        return spread and _built_elsewhere(node, evaluator)
+    if node.type == "computed_property_name":
+        return True
+    if node.type == "pair" and _key_name(node.child_by_field_name("key")) in _BROWSER_KEYS:
+        value = _unwrapped(node.child_by_field_name("value"))
+        parts = value.named_children if value is not None and value.type == "array" else [value]
+        return any(
+            part is None
+            or part.type == "spread_element"
+            or (part.type in _BUILT_ELSEWHERE and _built_elsewhere(part, evaluator))
+            for part in map(_unwrapped, parts)
+        )
+    if node.type == "pair" and _key_name(node.child_by_field_name("key")) in SETUP_KEYS:
+        value = _unwrapped(node.child_by_field_name("value"))  # a list something may add to
+        return (
+            value is not None and value.type == "identifier" and _escapes(evaluator, _text(value))
+        )
+    return _test_built_elsewhere(node, evaluator)
+
+
+_BROWSER_KEYS: Final = frozenset({"browser", "instances"})
+
+
+def _exported_objects(evaluator: _Evaluator, exports: list[Node | None]) -> list[Node]:
+    """The object literals a config's default exports are made of, spreads of the file's own
+    constants included: their `rootDir` is the config's, any other object's a project's."""
+    out: list[Node] = []
+    seen: set[tuple[int, int]] = set()
+    stack = list(exports)
+    while stack:
+        node = _unwrapped(stack.pop())
+        if node is None or _span(node) in seen:
+            continue
+        seen.add(_span(node))
+        if node.type == "object":
+            out.append(node)
+            parts = [c.named_children[0] for c in node.named_children if c.type == "spread_element"]
+            stack.extend(parts)
+        elif node.type == "identifier":
+            stack.append(evaluator.constants.get(_text(node)))
+        elif node.type == "call_expression":
+            args = node.child_by_field_name("arguments")
+            stack.extend(args.named_children if args is not None else [])
+        else:
+            stack.extend(_returned(evaluator, node) or [])
+    return out
+
+
+def _returned(evaluator: _Evaluator, node: Node | None) -> list[Node] | None:
+    """What a function written in the file, in place or by name, may return; None when it is not
+    one, or not one that returns a value directly (`async`)."""
+    node = _unwrapped(node)
+    if node is not None and node.type == "identifier":
+        node = _unwrapped(evaluator.constants.get(_text(node)))
+    if node is None or node.type not in _FUNCTIONS or node.children[0].type == "async":
+        return None
+    key = _span(node)
+    if key not in evaluator.returned:
+        body = node.child_by_field_name("body")
+        block = body is not None and body.type == "statement_block"
+        found = _returns(body) if body is not None and block else [body]
+        evaluator.returned[key] = [r for r in found if r is not None] or None
+    return evaluator.returned[key]
 
 
 #: TypeScript and grouping around a value that do not change it.
@@ -2729,47 +3030,74 @@ def _returns(body: Node) -> list[Node | None]:
     return out
 
 
-def _built_elsewhere(
-    node: Node | None, evaluator: _Evaluator, depth: int = 0, escaped: frozenset[str] = frozenset()
-) -> bool:
+def _built_elsewhere(node: Node | None, evaluator: _Evaluator, depth: int = 0) -> bool:
     """Whether a vite config's exported value may hold a `test` section the scan does not
-    see: anything but an object literal without spreads, through `defineConfig`, a same-file
-    constant, or a function returning such objects."""
+    see: anything but object literals, through `defineConfig`, `mergeConfig`, a same-file
+    constant, or a function returning such objects. What an object spreads is judged the same
+    way. The default export of another vite config, found by name, is read there
+    (`evaluator.vite_bases`): it is recorded as used, for its paths to count from here."""
     node = _unwrapped(node)
     if node is None or depth > MAX_DEPTH:
         return True
     kind = node.type
     if kind == "object":
-        return any(c.type == "spread_element" for c in node.named_children)
+        spread = [c.named_children[0] for c in node.named_children if c.type == "spread_element"]
+        return any(_built_elsewhere(s, evaluator, depth + 1) for s in spread)
+    if kind == "binary_expression":  # `...(on && {...})`: a falsy left side spreads nothing
+        operator = node.child_by_field_name("operator")
+        right = node.child_by_field_name("right")
+        return (
+            operator is None
+            or _text(operator) != "&&"
+            or _built_elsewhere(right, evaluator, depth + 1)
+        )
+    if kind == "member_expression":  # `...base.test`, the section the base writes out
+        base, prop = node.child_by_field_name("object"), node.child_by_field_name("property")
+        return (
+            base is None
+            or prop is None
+            or _text(prop) != "test"
+            or _text(base) not in evaluator.vite_bases
+            or _built_elsewhere(base, evaluator, depth + 1)
+        )
     if kind == "ternary_expression":  # either branch may be taken
         branches = [node.child_by_field_name(n) for n in ("consequence", "alternative")]
-        return any(_built_elsewhere(b, evaluator, depth + 1, escaped) for b in branches)
+        return any(_built_elsewhere(b, evaluator, depth + 1) for b in branches)
     if kind in ("identifier", "shorthand_property_identifier"):
-        if _text(node) in escaped:  # passed to a call that may change it (`merge(c, x)`)
+        name = _text(node)
+        if _escapes(evaluator, name):  # `merge(c, x)`, `const b = c`
             return True
-        constant = evaluator.constants.get(_text(node))
-        return constant is None or _built_elsewhere(constant, evaluator, depth + 1, escaped)
+        if name in evaluator.vite_bases and name not in evaluator.changed:
+            evaluator.used_bases.add(evaluator.vite_bases[name])
+            return False
+        if name not in evaluator.elsewhere:
+            evaluator.elsewhere[name] = True  # while it is read: a cycle is not readable
+            constant = evaluator.constants.get(name)
+            evaluator.elsewhere[name] = constant is None or _built_elsewhere(
+                constant, evaluator, depth + 1
+            )
+        return evaluator.elsewhere[name]
     if kind == "call_expression":
         fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
         params = [a for a in args.named_children if a.type != "comment"] if args else []
         name = _text(fn).rsplit(".", 1)[-1] if fn is not None else ""
+        if fn is None or not evaluator.is_helper(_text(fn)):
+            return True  # a function of this repository by that name
+        if name == "mergeConfig" and params:
+            return any(_built_elsewhere(p, evaluator, depth + 1) for p in params)
         if name != "defineConfig" or len(params) != 1:  # `defineConfig`, `vite.defineConfig`
-            return True  # `mergeConfig(base, ...)`, `require('./shared')`
-        return _built_elsewhere(params[0], evaluator, depth + 1, escaped)
+            return True  # `require('./shared')`, `merge(base, ...)`
+        return _built_elsewhere(params[0], evaluator, depth + 1)
     if kind in _FUNCTIONS:
         body = node.child_by_field_name("body")
         if body is None or body.type != "statement_block":  # `() => ({ ... })`
-            return _built_elsewhere(body, evaluator, depth + 1, escaped)
+            return _built_elsewhere(body, evaluator, depth + 1)
         returned = _returns(body)
-        return not returned or any(
-            _built_elsewhere(r, evaluator, depth + 1, escaped) for r in returned
-        )
+        return not returned or any(_built_elsewhere(r, evaluator, depth + 1) for r in returned)
     return True
 
 
-def _test_built_elsewhere(
-    node: Node, evaluator: _Evaluator, escaped: frozenset[str] = frozenset()
-) -> bool:
+def _test_built_elsewhere(node: Node, evaluator: _Evaluator) -> bool:
     """Whether `node` is a vite config's `test` key (`test: x` or `{ test }`) whose value is
     not written out in this file. A vite config is app code and its imports are not followed,
     so its test section must be; a regex or a string under `test` is a plugin's option, not
@@ -2782,22 +3110,162 @@ def _test_built_elsewhere(
         return False
     return value is None or (
         value.type in _BUILT_ELSEWHERE | {"object", "shorthand_property_identifier"}
-        and _built_elsewhere(value, evaluator, escaped=escaped)
+        and _built_elsewhere(value, evaluator)
     )
 
 
-def _escaped_names(root: Node) -> frozenset[str]:
-    """Names a file passes to a call other than `defineConfig`, which may change them in
-    place (`merge(config, shared)`, `apply(config)`)."""
-    names: set[str] = set()
+def _vite_bases(root: Node, evaluator: _Evaluator) -> dict[str, str]:
+    """The names a vite config gives other vite configs' default exports (`import base from
+    './vite.config.js'`, `const base = require(...)`), with their specifiers. Only files the
+    scan finds and reads by name count, and only a name nothing else in the file declares (a
+    parameter, say)."""
+    out: dict[str, str] = {}
     for node in _walk(root):
-        if node.type != "call_expression":
+        name: Node | None = None
+        source: Node | None = node
+        if node.type == "import_statement" and not _type_only(node):
+            clause = next((c for c in node.children if c.type == "import_clause"), None)
+            children = clause.named_children if clause is not None else []
+            name = next((c for c in children if c.type == "identifier"), None)
+        elif node.type == "variable_declarator":
+            name, source = node.child_by_field_name("name"), node.child_by_field_name("value")
+            if source is not None and source.type != "call_expression":
+                continue
+        spec = _imported(source) if name is not None and source is not None else None
+        if name is None or spec is None or not spec.startswith("."):
             continue
-        fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
-        if fn is None or args is None or _text(fn).rsplit(".", 1)[-1] == "defineConfig":
-            continue
-        names.update(_text(a) for a in args.named_children if a.type == "identifier")
-    return frozenset(names)
+        file = posixpath.basename(spec)
+        file = file if file.endswith(EXTENSIONS) else f"{file}.js"
+        if _VITE_NAMES.match(file) and len(evaluator.declared.get(_text(name), [])) == 1:
+            out[_text(name)] = spec
+    return out
+
+
+def _outer(node: Node) -> tuple[Node, Node | None]:
+    """`node` with the parentheses and type assertions around it, and what holds that."""
+    while node.parent is not None and node.parent.type in _WRAPPERS:
+        node = node.parent
+    return node, node.parent
+
+
+def _escapes(evaluator: _Evaluator, name: str) -> bool:
+    """Whether something in the file may change the object `name` holds. It may not when every
+    mention of the name is one of the uses `_is_kept` knows; any other counts as a change."""
+    if name not in evaluator.kept:
+        evaluator.kept[name] = False  # while it is judged: a cycle is not known to be harmless
+        evaluator.kept[name] = all(_is_kept(evaluator, use) for use in evaluator.uses.get(name, []))
+    return not evaluator.kept[name]
+
+
+def _is_kept(evaluator: _Evaluator, node: Node, depth: int = 0) -> bool:
+    """Whether the object `node` gives is only declared or exported here, or goes into something
+    that is itself kept: an object spreading it or holding it as `test` or a project, a
+    `defineConfig` / `mergeConfig` call, a name, a function's result. A copy holds the same
+    `test`, so a value is followed to its end. Also when only another option than those the
+    scan reads is taken from it."""
+    node, holder = _outer(node)
+    if holder is None or depth > MAX_DEPTH:
+        return False
+    kind = holder.type
+    if kind == "variable_declarator":
+        name = holder.child_by_field_name("name")
+        if name is None or name == node:
+            return name is not None
+        copied = _unwrapped(node)  # a plain alias (`const b = base`) is not followed
+        made = copied is not None and copied.type in ("object", "call_expression")
+        return made and name.type == "identifier" and not _escapes(evaluator, _text(name))
+    if kind in _DECLARING:
+        return True
+    if kind == "function_declaration":
+        return holder.child_by_field_name("name") == node
+    if kind == "spread_element":
+        return _is_spread_kept(evaluator, holder, depth)
+    if kind == "export_statement":
+        return True
+    if kind == "assignment_expression":
+        return holder.child_by_field_name("right") == node and _default_export(holder) is not None
+    if kind == "member_expression":
+        prop = holder.child_by_field_name("property")
+        outer, user = _outer(holder)
+        if user is None or prop is None or user.child_by_field_name("function") == outer:
+            return False  # `base.extend(x)` may change `base`
+        sensitive = _text(prop) in _HELD_KEYS
+        if sensitive:  # `...base.test`
+            return user.type == "spread_element" and _is_spread_kept(evaluator, user, depth)
+        return True
+    if kind == "object":  # `{ projects }`
+        return _text(node) in _HELD_KEYS and _is_kept(evaluator, holder, depth + 1)
+    if kind == "pair":
+        key = _key_name(holder.child_by_field_name("key"))
+        into = holder.parent
+        return key in _HELD_KEYS and into is not None and _is_kept(evaluator, into, depth + 1)
+    if kind == "ternary_expression":
+        branch = holder.child_by_field_name("condition") != node
+        return branch and _is_kept(evaluator, holder, depth + 1)
+    if kind == "binary_expression":
+        right = holder.child_by_field_name("right") == node
+        return right and _is_kept(evaluator, holder, depth + 1)
+    if kind == "array":
+        return _is_kept(evaluator, holder, depth + 1)
+    if kind == "arguments":
+        call = holder.parent
+        fn = call.child_by_field_name("function") if call is not None else None
+        called = _text(fn) if fn is not None else ""
+        helper = called.rsplit(".", 1)[-1] in _DEFINE_CALLS and evaluator.is_helper(called)
+        return helper and call is not None and _is_kept(evaluator, call, depth + 1)
+    if kind == "return_statement" or kind in _FUNCTIONS:
+        function: Node | None = holder
+        while function is not None and function.type not in _NESTED_SCOPES:
+            function = function.parent
+        return function is not None and _is_read(evaluator, function, depth + 1)
+    return False
+
+
+def _is_spread_kept(evaluator: _Evaluator, spread: Node, depth: int) -> bool:
+    into = spread.parent
+    return into is not None and into.type == "object" and _is_kept(evaluator, into, depth + 1)
+
+
+def _is_read(evaluator: _Evaluator, function: Node, depth: int) -> bool:
+    """Whether what `function` returns is only used as `_is_kept` allows: it is the config, or
+    every mention of its name calls it, or maps it over a list, in such a place."""
+    if function.type == "function_declaration":
+        names = [function.child_by_field_name("name")]
+    else:
+        outer, holder = _outer(function)
+        if holder is None or holder.type != "variable_declarator":
+            return _is_applied(evaluator, outer, depth)
+        names = [holder.child_by_field_name("name")]
+    uses = [u for n in names if n is not None for u in evaluator.uses.get(_text(n), []) if u != n]
+    key = _span(function)
+    if key in evaluator.reading:
+        return evaluator.reading[key]
+    evaluator.reading[key] = False
+    evaluator.reading[key] = all(_is_applied(evaluator, use, depth) for use in uses)
+    return evaluator.reading[key]
+
+
+def _is_applied(evaluator: _Evaluator, node: Node, depth: int) -> bool:
+    node, holder = _outer(node)
+    if holder is None or depth > MAX_DEPTH:
+        return False
+    if holder.type == "call_expression":  # `f()`
+        return _is_kept(evaluator, holder, depth + 1)
+    if holder.type == "arguments" and holder.parent is not None:
+        fn = holder.parent.child_by_field_name("function")
+        prop = fn.child_by_field_name("property") if fn is not None else None
+        if prop is not None and _text(prop) == "map":  # `list.map(f)`
+            return _is_kept(evaluator, holder.parent, depth + 1)
+    return _is_kept(evaluator, node, depth + 1)  # the exported function
+
+
+#: Options holding what the scan reads: code to load, or objects and lists that name it.
+_HELD_KEYS: Final = _ASSIGNED_KEYS | {"test", "browser", "instances"}
+#: Where a name is declared rather than used.
+_DECLARING: Final = frozenset(
+    {"import_clause", "import_specifier", "namespace_import", "import_require_clause"}
+    | {"export_specifier", "class_declaration"}
+)
 
 
 def _in_plugins(node: Node) -> bool:
@@ -2861,7 +3329,9 @@ def _from_code(
             not vitest_family or workspace or _in_test(node) or not _in_plugins(node)
         )
 
-    escaped = _escaped_names(root) if vite else frozenset()
+    evaluator.strict = vite
+    if vite:
+        evaluator.vite_bases = _vite_bases(root, evaluator)
     exports = 0
     for node in _walk(root):
         if workspace and (array := _workspace_array(node)) is not None:
@@ -2869,12 +3339,17 @@ def _from_code(
         exported = _default_export(node) if vite else None
         if exported is not None:
             exports += 1
-            if _built_elsewhere(exported, evaluator, escaped=escaped):
+            if _built_elsewhere(exported, evaluator):
                 found.mentions.append("test")  # its test section may be in what it is built from
-        if vite and _test_built_elsewhere(node, evaluator, escaped):
+        if vite and (_test_built_elsewhere(node, evaluator) or _changes_exports(node)):
             found.mentions.append("test")
     if vite and not exports:  # vite loads the default export: one the scan cannot find
         found.mentions.append("test")
+    own_roots = {
+        _span(pair)
+        for exported in _exported_objects(evaluator, [_default_export(n) for n in _walk(root)])
+        for pair in exported.named_children
+    }
     for node in _walk(root):
         key: str | None = None
         key_node: Node | None = None
@@ -2895,7 +3370,7 @@ def _from_code(
                 values = [right] if right is not None else []
         elif node.type in ("import_statement", "export_statement"):  # `export ... from 'x'` too
             spec = _imported(node)
-            if follow_imports and spec is not None:
+            if follow_imports and spec is not None and not _type_only(node):
                 _follow_import(found, [_Name(spec)])
         elif node.type == "call_expression":
             spec = _imported(node)
@@ -2932,16 +3407,21 @@ def _from_code(
                 found.add(key, evaluator.values(value_node))
         elif key in ROOT_KEYS:
             for value_node in values:
-                found.add_root(evaluator.values(value_node))
+                own = node.type == "assignment_expression" or _span(node) in own_roots
+                found.add_root(evaluator.values(value_node), own=own)
         elif key == PRESET_KEY:
             for value_node in values:
                 found.add_follow(key, evaluator.values(value_node))
         elif is_project_key(key, key_node):
             read.add(_span(key_node))
+            found.has_projects = found.has_projects or key == "projects"
             if (inner := _member_name(key_node)) is not None:
                 read.add(_span(inner))
             for value_node in values:
                 found.add_project(key, _code_projects(evaluator, value_node))
+    if evaluator.used_bases:  # read by name; here so that its paths count from here too
+        found.vite_bases = sorted(evaluator.used_bases)
+        found.add_follow("import", [_Here(spec) for spec in found.vite_bases])
     for node in _walk(root):
         if node.type in ("property_identifier", "shorthand_property_identifier", "string"):
             name = _string(node) if node.type == "string" else _text(node)
@@ -3375,7 +3855,7 @@ def _read_mocha(
             elif lower.endswith(tuple(_CODE_EXTENSIONS)):  # a module a config loads
                 return _mocha_code(source, path, paths)
             else:
-                data = json.loads(_strip_json_comments(source))
+                data = json.loads(_strip_trailing_commas(_strip_json_comments(source)))
         except (ValueError, yaml.YAMLError, RecursionError):
             return unreadable("not valid JSON or YAML")
     if data is None:
@@ -3612,7 +4092,8 @@ def _scanned_configs(paths: frozenset[str]) -> list[str]:
         parts = path.split("/")
         if any(p in _SKIP_DIRS for p in parts[:-1]):
             return False
-        return _SCANNED.match(parts[-1]) is not None
+        name = parts[-1].lower()  # `jest.config.js.template` is no config: no runner reads it
+        return _SCANNED.match(name) is not None and name.endswith(EXTENSIONS)
 
     return sorted(p for p in paths if wanted(p))
 
@@ -3632,7 +4113,7 @@ def _read_config(
     try:
         if config.lower().endswith(".json"):
             try:
-                data = json.loads(source)
+                data = json.loads(source.removeprefix(_BOM))
             except (ValueError, RecursionError):
                 return None, _warning(
                     ScanIssue.UNREADABLE,
@@ -3675,6 +4156,35 @@ def _runner_by_name(config: str) -> str:
     return "vitest" if _VITEST_NAMES.match(posixpath.basename(config)) else "jest"
 
 
+def _unread_bases(uses: list[tuple[str, str]], with_projects: set[str]) -> list[ScanWarning]:
+    """Vite configs built from a base whose own reading does not vouch for them: a file not
+    read as a vite config (`vite.config/index.js`), one in a fixture directory (its findings do
+    not block), or one that sets projects, which count from the config using it."""
+    bad = {
+        base
+        for _, base in uses
+        if base in with_projects
+        or _is_fixture(base)
+        or _VITE_NAMES.match(posixpath.basename(base)) is None
+    }
+    changed = True
+    while changed:  # a base built from such a base
+        more = {config for config, base in uses if base in bad} - bad
+        bad |= more
+        changed = bool(more)
+    return [
+        _warning(
+            ScanIssue.UNREAD_MENTION,
+            config,
+            f"{config}: test is taken from {base}, which the scan does not read for this config "
+            "(a fixture, a file of another name, or one that sets projects)",
+            "test",
+        )
+        for config, base in dict.fromkeys(uses)
+        if base in bad
+    ]
+
+
 def setup_files(tree: TreeReader, *, test_cmd: str | None = None) -> SetupScan:
     """The files jest and vitest configs in `tree` load as test code, and the config modules
     they load, read without running anything. `test_cmd`, the command the run judges, is read
@@ -3697,6 +4207,8 @@ def setup_files(tree: TreeReader, *, test_cmd: str | None = None) -> SetupScan:
     mocha_sections: dict[str, Any] = {}  # package.json `mocha` keys
     #: Setup values, resolved after the walk, when every preset-like module is known.
     pending: list[tuple[str, str, _Value, list[str]]] = []
+    vite_uses: list[tuple[str, str]] = []  # (vite config, a base it is built from)
+    with_projects: set[str] = set()  # configs setting projects, a workspace or an `extends`
 
     def preset_like(config: str) -> bool:
         """Whether `<rootDir>` and `./` values in `config` belong to the projects using it."""
@@ -3754,7 +4266,14 @@ def setup_files(tree: TreeReader, *, test_cmd: str | None = None) -> SetupScan:
         ]
         here = posixpath.dirname(config)
         roots: list[str] = []
-        for root in found.roots:
+        if found.has_projects or found.projects:
+            with_projects.add(config)
+        for spec in found.vite_bases:
+            for base in _resolve(config, "import", _Here(spec), [], paths).files:
+                vite_uses.append((config, base))
+        own_names = [v.text for v, own in found.roots if own and not isinstance(v, _Unread)]
+        own_places = [_inside(posixpath.join(here, name.strip())) for name in own_names]
+        for root, own in found.roots:
             if isinstance(root, _Unread):
                 warnings.append(
                     _warning(
@@ -3767,11 +4286,17 @@ def setup_files(tree: TreeReader, *, test_cmd: str | None = None) -> SetupScan:
                 )
                 continue
             text = root.text.strip()
+            starts = [here]
             if text.startswith("<rootDir>"):  # an inline project's root, under its config's
                 text = text[len("<rootDir>") :].lstrip("/") or "."
-            resolved = _inside(posixpath.join(here, text) if here else text)
-            if resolved is not None:
-                roots.append(resolved)
+                starts += [place for place in own_places if place is not None]
+            elif found.has_projects and not own and isinstance(root, _Name):
+                # an inline project's plain root is taken from where jest runs
+                starts += [d for d in _ancestors(here) if d in packages.by_dir or not d]
+            for start in starts:
+                resolved = _inside(posixpath.join(start, text) if start else text)
+                if resolved is not None:
+                    roots.append(resolved)
         roots = list(dict.fromkeys(roots))
         for mention in sorted(set(found.mentions)):
             warnings.append(
@@ -3877,6 +4402,8 @@ def setup_files(tree: TreeReader, *, test_cmd: str | None = None) -> SetupScan:
                 if target not in seen:
                     seen.add(target)
                     queue.append((target, hops + 1))
+
+    warnings.extend(_unread_bases(vite_uses, with_projects))
 
     # A config's setup values are resolved once every module is known: a config found by name
     # may also be loaded by another config (a shared base), and then its `<rootDir>` and `./`

@@ -734,7 +734,7 @@ def test_a_project_glob_the_scan_cannot_match_blocks(glob: str) -> None:
     [
         "npm test -w packages/a -- -c x.js",
         "npm --workspace=packages/a run test -- --config x.js",
-        "npm --silent test -- -c x.js",
+        "npm --loglevel=silent test -- -c x.js",
         "pnpm --filter a test -c x.js",
         "yarn workspace a test --config x.js",
         "npm run -- -c x.js",
