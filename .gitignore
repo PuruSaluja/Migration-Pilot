@@ -28,3 +28,6 @@ build/
 .coverage
 .coverage.*
 htmlcov/
+
+# Downloaded by scripts/fetch-fixture-deps.py (P2-16)
+tests/fixtures/repos/.deps/
