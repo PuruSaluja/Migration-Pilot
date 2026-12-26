@@ -292,6 +292,28 @@ class VerifyResult(DomainModel):
         return self
 
 
+class BaselineStop(StrEnum):
+    """Why a baseline cannot be used (FR-4, §11.2). `Baseline.end_status` maps each to the
+    run's end state."""
+
+    STAGE_RED = "stage_red"  # install, build or typecheck failed
+    TESTS_RED = "tests_red"  # a test failed in every run, or the runner itself failed
+    TOO_FLAKY = "too_flaky"  # more than the allowed share of tests had mixed results
+    NO_TESTS = "no_tests"  # nothing was executed
+    NO_RESULTS = "no_results"  # a run left no report or summary that can be read
+    PASSED_IDS_UNKNOWN = "passed_ids_unknown"  # the output does not name the passed tests
+    CLASSIFIER_BLOCKING = "classifier_blocking"  # test code may have been missed (§11.2)
+
+
+#: Problems that are not a red repository: it could not be judged, so the owner is asked.
+_UNJUDGED = frozenset({BaselineStop.PASSED_IDS_UNKNOWN, BaselineStop.CLASSIFIER_BLOCKING})
+
+
+class BaselineProblem(DomainModel):
+    kind: BaselineStop
+    message: str
+
+
 class Baseline(DomainModel):
     """FR-4 on the unmodified repo. A baseline that went red before the tests (install,
     build or typecheck failed) is still a `Baseline`: its `stages` end with the failing one
@@ -307,12 +329,26 @@ class Baseline(DomainModel):
     test_file_hashes: dict[str, str]  # path -> sha256, from the host walk (§11.2)
     test_count: NonNegInt  # executed count, highest of the runs (§11.2 b)
     coverage_pct: Percent | None = None
+    #: Why this baseline cannot be used; empty for a usable one.
+    problems: list[BaselineProblem] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    #: jest's resolved config as compared with the final run's (§11.2 e); None without one.
+    runner_config: str | None = None
 
     @property
     def red_stage(self) -> VerifyStage | None:
         """The pre-test stage that failed, if one did (the tests then never ran)."""
         failed = [s.stage for s in self.stages if not s.passed]
         return failed[0] if failed else None
+
+    def end_status(self) -> RunStatus | None:
+        """The state the run ends in because of this baseline, or None to go on. A red
+        repository is END_BASELINE_RED (FR-4: no edits, no PR); one that could not be judged
+        is END_ESCALATED, for the owner (§7.4, §11.2)."""
+        kinds = {p.kind for p in self.problems}
+        if self.red_stage is not None or kinds - _UNJUDGED:
+            return RunStatus.END_BASELINE_RED
+        return RunStatus.END_ESCALATED if kinds else None
 
     @model_validator(mode="after")
     def _check(self) -> Self:

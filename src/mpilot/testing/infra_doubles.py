@@ -45,6 +45,7 @@ from mpilot.core.types import (
     StepId,
     Usage,
 )
+from mpilot.detect.env import EnvDetection
 from mpilot.knowledge.base import (
     ChangelogChunk,
     CodemodEntry,
@@ -107,7 +108,6 @@ from mpilot.orchestrator.base import (
     SingleRow,
 )
 from mpilot.policy.gate import TreeReader
-from mpilot.policy.test_files import TestFileClassifier
 from mpilot.sandbox.base import (
     CacheMode,
     ContainerRuntime,
@@ -932,11 +932,12 @@ class StaticVerifier:
         self,
         sb: Sandbox,
         ws: Workspace,
-        env: EnvProfile,
-        classifier: TestFileClassifier,
+        detection: EnvDetection,
+        tree: TreeReader,
         *,
         run_id: RunId,
         runs: int = 3,
+        max_flaky_pct: float = 5.0,
     ) -> Baseline:
         return self.baseline_result
 

@@ -6,7 +6,8 @@ Two kinds of run, never mixed up:
 - `final_verify` builds a *fresh* sandbox from the exact mirror commit to be pushed. Success,
   levels L0-L2 and every gate check judge only its `FinalVerification` (§9.5).
 
-Implementations: baseline P2-17/P2-18, pipeline P3-11, final verification P3-13.
+Implementations: baseline `verify/baseline.py` (P2-17, coverage P2-18), pipeline P3-11,
+final verification P3-13.
 """
 
 from __future__ import annotations
@@ -15,9 +16,10 @@ from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
 from mpilot.core.types import AttemptId, RunId
+from mpilot.detect.env import EnvDetection
 from mpilot.models.artifacts import FinalVerification
 from mpilot.models.domain import Baseline, EnvProfile, VerifyResult
-from mpilot.policy.test_files import TestFileClassifier
+from mpilot.policy.gate import TreeReader
 from mpilot.sandbox.base import CacheMode, Sandbox, SandboxDriver, Workspace
 from mpilot.vcs.base import Mirror
 
@@ -28,18 +30,21 @@ class Verifier(Protocol):
         self,
         sb: Sandbox,
         ws: Workspace,
-        env: EnvProfile,
-        classifier: TestFileClassifier,
+        detection: EnvDetection,
+        tree: TreeReader,
         *,
         run_id: RunId,
         runs: int = 3,
+        max_flaky_pct: float = 5.0,
     ) -> Baseline:
-        """FR-4: install -> build -> typecheck -> test `runs` times on the unmodified repo,
-        plus one coverage run (D4). Records the stage results, P0 (passing in every run),
-        flaky ids, the executed count (highest run, D9) and test-file hashes from the host
-        walk (§11.2). Never raises for a red baseline: a failing install, build or typecheck
-        ends the pipeline there (`Baseline.red_stage`, no test runs), red or > 5% flaky
-        tests are in `runs`; the caller stores it and ends the run END_BASELINE_RED."""
+        """FR-4: install -> build -> typecheck -> test `runs` times on the unmodified repo
+        (plus one coverage run, D4, P2-18). `tree` is the base commit (the mirror) and `ws`
+        a fresh checkout of it. Records the stage results, P0 (passing in every run), flaky
+        ids, the executed count (highest run, D9), jest's resolved config and the test-file
+        hashes from the host walk (§11.2). The classifier is built here, from the tree, the
+        results and the resolved config, so it is not a parameter. Never raises for a red or
+        unjudgeable baseline: `Baseline.problems` says why and `Baseline.end_status()` how
+        the run ends; the caller stores it."""
         ...
 
     async def verify(

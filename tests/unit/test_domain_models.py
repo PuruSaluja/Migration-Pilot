@@ -212,6 +212,9 @@ SAMPLES: dict[type[d.DomainModel], Callable[[], d.DomainModel]] = {
     d.TestResult: _tests,
     d.VerifyStageResult: lambda: _verify().stages[1],
     d.VerifyResult: _verify,
+    d.BaselineProblem: lambda: d.BaselineProblem(
+        kind=d.BaselineStop.TESTS_RED, message="1 test fails in every run"
+    ),
     d.Baseline: lambda: d.Baseline(
         run_id=RUN,
         stages=[d.VerifyStageResult(stage=d.VerifyStage.INSTALL, passed=True)],

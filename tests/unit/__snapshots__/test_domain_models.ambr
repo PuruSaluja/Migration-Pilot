@@ -392,6 +392,41 @@
     }),
     'Baseline': dict({
       '$defs': dict({
+        'BaselineProblem': dict({
+          'additionalProperties': False,
+          'properties': dict({
+            'kind': dict({
+              '$ref': '#/$defs/BaselineStop',
+            }),
+            'message': dict({
+              'title': 'Message',
+              'type': 'string',
+            }),
+          }),
+          'required': list([
+            'kind',
+            'message',
+          ]),
+          'title': 'BaselineProblem',
+          'type': 'object',
+        }),
+        'BaselineStop': dict({
+          'description': '''
+            Why a baseline cannot be used (FR-4, §11.2). `Baseline.end_status` maps each to the
+            run's end state.
+          ''',
+          'enum': list([
+            'stage_red',
+            'tests_red',
+            'too_flaky',
+            'no_tests',
+            'no_results',
+            'passed_ids_unknown',
+            'classifier_blocking',
+          ]),
+          'title': 'BaselineStop',
+          'type': 'string',
+        }),
         'FailedTest': dict({
           'additionalProperties': False,
           'properties': dict({
@@ -635,9 +670,28 @@
           'type': 'array',
           'uniqueItems': True,
         }),
+        'problems': dict({
+          'items': dict({
+            '$ref': '#/$defs/BaselineProblem',
+          }),
+          'title': 'Problems',
+          'type': 'array',
+        }),
         'run_id': dict({
           'title': 'Run Id',
           'type': 'string',
+        }),
+        'runner_config': dict({
+          'anyOf': list([
+            dict({
+              'type': 'string',
+            }),
+            dict({
+              'type': 'null',
+            }),
+          ]),
+          'default': None,
+          'title': 'Runner Config',
         }),
         'runs': dict({
           'items': dict({
@@ -666,6 +720,13 @@
           'title': 'Test File Hashes',
           'type': 'object',
         }),
+        'warnings': dict({
+          'items': dict({
+            'type': 'string',
+          }),
+          'title': 'Warnings',
+          'type': 'array',
+        }),
       }),
       'required': list([
         'run_id',
@@ -676,6 +737,43 @@
         'test_count',
       ]),
       'title': 'Baseline',
+      'type': 'object',
+    }),
+    'BaselineProblem': dict({
+      '$defs': dict({
+        'BaselineStop': dict({
+          'description': '''
+            Why a baseline cannot be used (FR-4, §11.2). `Baseline.end_status` maps each to the
+            run's end state.
+          ''',
+          'enum': list([
+            'stage_red',
+            'tests_red',
+            'too_flaky',
+            'no_tests',
+            'no_results',
+            'passed_ids_unknown',
+            'classifier_blocking',
+          ]),
+          'title': 'BaselineStop',
+          'type': 'string',
+        }),
+      }),
+      'additionalProperties': False,
+      'properties': dict({
+        'kind': dict({
+          '$ref': '#/$defs/BaselineStop',
+        }),
+        'message': dict({
+          'title': 'Message',
+          'type': 'string',
+        }),
+      }),
+      'required': list([
+        'kind',
+        'message',
+      ]),
+      'title': 'BaselineProblem',
       'type': 'object',
     }),
     'Budgets': dict({

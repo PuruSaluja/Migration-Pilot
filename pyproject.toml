@@ -86,6 +86,7 @@ allowed-confusables = ["›", "×", "❯"]
 "tests/unit/test_cache_docker.py" = ["S101", "S103", "S105", "S106", "S108", "F811"]  # S108: /tmp inside the container
 "tests/unit/test_images_docker.py" = ["S101", "S103", "S105", "S106", "S108", "F811"]  # S108: /tmp inside the container
 "tests/unit/test_fixture_repos_docker.py" = ["S101", "F811"]  # docker_helpers fixtures, by name
+"tests/unit/test_verify_baseline_docker.py" = ["S101", "F811"]
 "scripts/fetch-fixture-deps.py" = ["S310", "T201"]  # refuses non-https urls; a CLI that prints
 # Alembic revisions are generated, frozen snapshots; long constraint strings stay as emitted.
 "src/mpilot/models/migrations/versions/*.py" = ["E501"]

@@ -298,6 +298,7 @@ any → END:BUDGET_EXCEEDED | END:ERROR | END:CANCELLED ;  ESCALATED → END:ESC
 
 **Rules [REC]**
 - **Any edit after INTEGRITY_CHECK** (including a Critic `revise`) re-runs the whole INTEGRITY_CHECK sequence.
+- **A baseline that cannot be judged** (a blocking classifier finding, §11.2, or a test command whose output does not name the tests that passed, so there is no `P0`) ends the run as `END:ESCALATED` for the owner. A red repository (a failing stage or test, more than 5% flaky, a timeout, no executed test or no readable result) ends `END:BASELINE_RED`. Neither makes an edit or opens a PR.
 - **Success** is judged only on the final verification run (§9.5) and the mirror commit, and requires all of:
   - all baseline-passing, non-flaky tests pass
   - build and typecheck pass
@@ -724,6 +725,7 @@ class EnvProfile:     language; runtime_version; package_manager; install_cmd; b
                       image_digest; lockfile_hashes; detection_sources
 class Baseline:       stages  # install/build/typecheck results; a red pre-test stage ends them, with no runs
                       runs; passing_ids; flaky_ids; test_file_hashes; test_count; coverage_pct?
+                      problems: [{kind, message}]; warnings; runner_config?  # why it cannot be used (§7.4)
 class Plan:           id; run_id; steps: list[Step]; risks; changelog_refs; approved?
 class Step:           id; order; type: bump|codemod|edit_cluster|config|test_touch|verify; description
                       target_files; rationale; status: pending|running|done|failed|skipped; attempts
@@ -1281,6 +1283,7 @@ Quality is the metric, not speed. With roughly two-thirds of tasks on Sonnet, ex
 | 2026-12-25 | v1.5 (owner decision): the known gaps in §11.2's static reading (P2-15m, j, k, l, h, d) are to close before the Phase 6 gate, not before the baseline relies on it; false stops on real repos are cut first (P2-15n) | The scan stopped 8 of 15 popular repos, so most runs would end before any work, while the open gaps are rare routes. No rule is removed: what blocks today still blocks, and the gaps stay listed |
 | 2026-12-25 | v1.5 (P2-15i, after the fourth spec review): §11.2 a shell value whose end is not certain blocks; a flag may name a tsconfig that only `extends`; a repo package may share the start of a builtin's name; a setting after more than 32 `cd`s blocks; the settings cap counts entries times directories | The one-pass word reader cut some quoted values short with no warning (`sh -c "NODE_PATH=\"src\" jest"`), so test code could be missed silently |
 | 2026-12-25 | v1.5 (P2-15n): §11.2 false stops on real repositories are read instead (jest's own node environment, templates of configs, type-only imports, byte-order marks, paths built from readable parts, projects returned by a function, an inline project's plain `rootDir`, vite configs spreading another, quiet npm flags) | 8 of 15 popular repositories were stopped, 4 of them for no reason. Now 4 are, all because they test with their own source or a built file (jest, vitest, nx, typeorm); 6 of 25 repositories not looked at before stop. Nothing is waived: each case is classified, and what cannot be read still blocks. Two silent misses were closed (`path.join(__dirname, '/x')`, a parameter hiding a constant) |
+| 2026-12-26 | v1.5 (P2-17): §7.4 says which end state a baseline leads to: red (stage, test, > 5% flaky, timeout, nothing executed, no readable result) is `END:BASELINE_RED`; a baseline that cannot be judged (blocking classifier finding, passed test IDs unknown) is `END:ESCALATED` | FR-4 and §11.2 said such a baseline stops, not where; a repository that could not be judged is not a red one, and the owner can act on it (set `[detect].test_cmd`, or fix the config the scan cannot read) |
 
 ---
 
