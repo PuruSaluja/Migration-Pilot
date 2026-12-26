@@ -10,7 +10,8 @@ Commands come from the `EnvProfile` and run with `sh -c` from the workspace root
 install has the registry. Results come from the JUnit report where the runner can write one,
 otherwise from the whole output, redirected to a file so that no tail is cut. The files the
 baseline asks for are read while the sandbox is frozen and removed inside it, so the host
-writes nothing to the workspace.
+writes nothing to the workspace (`sandbox_io.py`). A usable baseline gets one more run for
+coverage (`coverage.py`, D4), which is not part of the judged runs.
 
 The rules that decide (`judge`) are pure:
 - a timed-out suite, a run whose exit code contradicts its results, or a test that fails in
@@ -52,12 +53,12 @@ from mpilot.policy.runner_config import (
 from mpilot.policy.test_files import hash_test_files
 from mpilot.policy.test_scan import build_classifier
 from mpilot.sandbox.base import ExecResult, Sandbox, Workspace
+from mpilot.verify.coverage import measure_coverage
 from mpilot.verify.junit import MAX_JUNIT_BYTES, JunitParseError, parse_junit
 from mpilot.verify.results import ParsedTests, Runner, to_test_result
+from mpilot.verify.sandbox_io import free_name, remove, sh, take
 from mpilot.verify.testlog import MAX_LOG_CHARS, LogParseError, parse_log
 
-#: NFR-2: the longest one command of the baseline may take.
-STAGE_TIMEOUT_S: Final = 20 * 60
 #: Files the baseline has commands write at the workspace root (a free name is chosen when
 #: the repository already has one of these).
 REPORT_FILE: Final = "mpilot-junit.xml"
@@ -169,47 +170,6 @@ def judge(runs: Sequence[RunRecord], *, max_flaky_pct: float = 5.0) -> Verdict:
 # ---------------------------------------------------------------- the pipeline
 
 
-def _free_name(name: str, paths: frozenset[str]) -> str:
-    """`name`, or `name` with a number, so that nothing of the repository is touched."""
-    stem, dot, suffix = name.rpartition(".")
-    candidate, n = name, 0
-    while candidate in paths or any(p.startswith(candidate + "/") for p in paths):
-        n += 1
-        candidate = f"{stem}-{n}{dot}{suffix}"
-    return candidate
-
-
-async def _sh(
-    sb: Sandbox,
-    command: str,
-    *,
-    network: NetworkMode = NetworkMode.NONE,
-    env: dict[str, str] | None = None,
-) -> ExecResult:
-    return await sb.exec(["sh", "-c", command], network=network, timeout_s=STAGE_TIMEOUT_S, env=env)
-
-
-async def _remove(sb: Sandbox, name: str) -> None:
-    """Remove a file the baseline asked for, inside the sandbox (`name` is one of ours)."""
-    await _sh(sb, f"rm -f {name}")
-
-
-async def _take(sb: Sandbox, ws: Workspace, name: str, max_bytes: int) -> str | None:
-    """The text of `name` (None if it is absent), which is then removed. Raises
-    `PathEscapeError` for a link or a file over `max_bytes`."""
-    try:
-        async with sb.frozen():
-            try:
-                blob = ws.read_blob(name, max_bytes=max_bytes)
-            except FileNotFoundError:
-                return None
-        if blob.mode == "120000":
-            raise PathEscapeError(f"{name} is a symlink")
-        return blob.data.decode("utf-8", "replace")
-    finally:
-        await _remove(sb, name)
-
-
 def _stage_result(stage: VerifyStage, res: ExecResult) -> VerifyStageResult:
     output = f"{res.stdout_tail}\n{res.stderr_tail}".strip()
     return VerifyStageResult(
@@ -233,11 +193,11 @@ async def _resolved_config(
     command = detection.show_config()
     if command is None:
         return None
-    target = _free_name(SHOW_CONFIG_FILE, paths)
-    await _remove(sb, target)
-    res = await _sh(sb, f"{{\n{command}\n}} > {target}", env=dict(_ENV))
+    target = free_name(SHOW_CONFIG_FILE, paths)
+    await remove(sb, target)
+    res = await sh(sb, f"{{\n{command}\n}} > {target}", env=dict(_ENV))
     try:
-        output = await _take(sb, ws, target, MAX_OUTPUT_BYTES)
+        output = await take(sb, ws, target, MAX_OUTPUT_BYTES)
         return parse_jest_show_config(
             output or "", paths, command=detection.profile.test_cmd, exit_code=res.exit_code
         )
@@ -268,16 +228,16 @@ async def _test_run(
     """One run of the test command: from its JUnit report, else from its whole output."""
     command = detection.profile.test_cmd
     runner = _runner_of(detection)
-    report = _free_name(REPORT_FILE, paths)
+    report = free_name(REPORT_FILE, paths)
     junit = detection.junit(report)
     parsed: ParsedTests | None = None
     why = ""
     junit_path: str | None = None
     if junit is not None and runner is not None:
-        await _remove(sb, report)
-        res = await _sh(sb, junit.cmd, env={**_ENV, **junit.env})
+        await remove(sb, report)
+        res = await sh(sb, junit.cmd, env={**_ENV, **junit.env})
         try:
-            xml = await _take(sb, ws, report, MAX_JUNIT_BYTES)
+            xml = await take(sb, ws, report, MAX_JUNIT_BYTES)
             if xml is None:
                 why = "no JUnit report was written"
             else:
@@ -296,11 +256,11 @@ async def _test_run(
             except LogParseError as exc:
                 why = f"{why}; {exc}"
     else:
-        target = _free_name(LOG_FILE, paths)
-        await _remove(sb, target)
-        res = await _sh(sb, f"{{\n{command}\n}} > {target} 2>&1", env=dict(_ENV))
+        target = free_name(LOG_FILE, paths)
+        await remove(sb, target)
+        res = await sh(sb, f"{{\n{command}\n}} > {target} 2>&1", env=dict(_ENV))
         try:
-            output = await _take(sb, ws, target, MAX_LOG_CHARS)
+            output = await take(sb, ws, target, MAX_LOG_CHARS)
             parsed = parse_log(output or "", runner=runner, command=command)
         except (PathEscapeError, LogParseError) as exc:
             why = str(exc)
@@ -358,7 +318,7 @@ async def run_baseline(
     stages = [
         _stage_result(
             VerifyStage.INSTALL,
-            await _sh(sb, env.install_cmd, network=NetworkMode.REGISTRY),
+            await sh(sb, env.install_cmd, network=NetworkMode.REGISTRY),
         )
     ]
     warnings = list(sb.warnings)
@@ -370,7 +330,7 @@ async def run_baseline(
         (VerifyStage.TYPECHECK, env.typecheck_cmd),
     ):
         if command is not None and stages[-1].passed:
-            stages.append(_stage_result(stage, await _sh(sb, command, env=dict(_ENV))))
+            stages.append(_stage_result(stage, await sh(sb, command, env=dict(_ENV))))
     if not stages[-1].passed:
         failed = stages[-1]
         return Baseline(
@@ -407,15 +367,6 @@ async def run_baseline(
     built = build_classifier(tree, results, resolved=resolved, test_cmd=env.test_cmd)
     warnings.extend(str(w) for w in built.warnings)
     hashes = {p: h for p, h in hash_test_files(checkout, built.classifier).items() if p in paths}
-    try:
-        async with sb.frozen():
-            after = ws.walk_tree(rules)
-        changed = frozenset(p for p in hashes if after.entries.get(p) != checkout.entries[p])
-        if changed:
-            warnings.append(f"the test run changed test files: {_named(changed)}")
-    except PathEscapeError as exc:
-        warnings.append(f"the workspace could not be read again after the tests: {exc}")
-
     verdict = judge(records, max_flaky_pct=max_flaky_pct)
     problems = list(verdict.problems)
     if built.blocking:
@@ -426,6 +377,23 @@ async def run_baseline(
                 + "; ".join(str(w) for w in built.blocking[:_MAX_NAMED]),
             )
         )
+    coverage_pct: float | None = None
+    if not problems:  # one extra run (D4), only for a baseline that will be judged against
+        coverage = await measure_coverage(sb, ws, detection, paths)
+        coverage_pct = coverage.percent
+        if coverage.percent is None:
+            warnings.append(f"coverage not measured: {coverage.note}")
+        elif coverage.note is not None:
+            warnings.append(coverage.note)
+    try:
+        async with sb.frozen():
+            after = ws.walk_tree(rules)
+        changed = frozenset(p for p in hashes if after.entries.get(p) != checkout.entries[p])
+        if changed:
+            warnings.append(f"the test run changed test files: {_named(changed)}")
+    except PathEscapeError as exc:
+        warnings.append(f"the workspace could not be read again after the tests: {exc}")
+
     return Baseline(
         run_id=run_id,
         stages=stages,
@@ -434,6 +402,7 @@ async def run_baseline(
         flaky_ids=verdict.flaky,
         test_file_hashes=hashes,
         test_count=max(r.result.executed_count for r in records),
+        coverage_pct=coverage_pct,
         problems=problems,
         warnings=_unique(warnings),
         runner_config=resolved.comparable if resolved is not None else None,

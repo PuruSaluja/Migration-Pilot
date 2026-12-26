@@ -211,9 +211,10 @@ class ScriptedSandbox(FakeSandbox):
         assert list(argv[:2]) == ["sh", "-c"]
         command = argv[2]
         self.commands.append((command, network, dict(env or {})))
-        if command.startswith("rm -f "):
-            for name in command.split()[2:]:
-                self.ws.files.pop(name, None)
+        if command.startswith(("rm -f ", "rm -rf ")):
+            for name in command.split()[2:]:  # the fake of `rm`: a file, or a whole folder
+                for path in [p for p in self.ws.files if p == name or p.startswith(name + "/")]:
+                    del self.ws.files[path]
             return done()
         for marker, step in self.steps.items():
             if marker in command:

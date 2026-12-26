@@ -6,10 +6,10 @@ which fail, which are flaky) are in `tests/unit/fixture_repos.py`, and
 
 | Fixture | Stack | Behaviour |
 |---|---|---|
-| `py-green` | pip + pytest, pyright | 6 tests, all pass |
+| `py-green` | pip + pytest + pytest-cov, pyright | 6 tests, all pass; one function untested |
 | `py-flaky` | pip + pytest | 24 tests; one fails in the second run only (4%, under FR-4's 5%) |
 | `py-red` | pip + pytest | 6 tests; one fails every run (a real bug in `shop/cart.py`) |
-| `node-green` | npm + jest, a build script | 5 tests, all pass |
+| `node-green` | npm + jest, a build script | 5 tests, all pass; one function untested |
 | `node-red` | npm + jest | 5 tests; one fails every run |
 
 ## Dependencies

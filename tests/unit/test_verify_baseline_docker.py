@@ -126,8 +126,18 @@ def test_the_baseline_of_each_fixture(
     assert all(p.startswith(folder_of_tests(name)) for p in baseline.test_file_hashes)
     assert (baseline.runner_config is not None) is (fixture.ecosystem is Ecosystem.NODE)
     assert not any("changed test files" in w for w in baseline.warnings)
+    # D4: measured where the repository installs a tool (pytest-cov in py-green, jest's own
+    # in node-green), each with one function no test calls; "n/a" elsewhere, and not run for
+    # a baseline that cannot be used.
+    if name in ("py-green", "node-green"):
+        assert baseline.coverage_pct is not None, baseline.warnings
+        assert 50 < baseline.coverage_pct < 100
+    else:
+        assert baseline.coverage_pct is None
+    assert any("coverage not measured" in w for w in baseline.warnings) is (name == "py-flaky")
     assert unchanged(repo, tree)
     assert not list(repo.glob("mpilot-*")), "the baseline left its files behind"
+    assert not (repo / ".coverage").exists()
 
 
 def test_more_than_five_percent_flaky_ends_the_baseline_red(

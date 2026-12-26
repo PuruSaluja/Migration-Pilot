@@ -9,3 +9,7 @@ def line_total(price: int, quantity: int) -> int:
 
 def total(lines: list[tuple[int, int]]) -> int:
     return sum(line_total(price, quantity) for price, quantity in lines)
+
+
+def untested_discount(price: int) -> int:
+    return price // 10
