@@ -7,6 +7,7 @@ flags come from the config loader (P1-05), so those flags default to `None` here
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import Annotated
@@ -25,7 +26,8 @@ from mpilot.detect.env import ImageRef, detect_env
 from mpilot.detect.local import open_local_tree
 from mpilot.knowledge.base import DetectOverrides
 from mpilot.models.domain import Ecosystem
-from mpilot.sandbox.images import ImageError, resolve_image_ref
+from mpilot.sandbox.images import ImageError, image_specs, resolve_image_ref
+from mpilot.sandbox.selftest import CheckResult, passed, run_selftest
 
 logger = logging.getLogger("mpilot.cli")
 
@@ -233,10 +235,39 @@ def detect(
     typer.echo(detection.profile.model_dump_json(indent=2))
 
 
+async def _selftest_results(config: Config) -> list[CheckResult]:
+    """The sandbox checks on this host's Docker, with the built images. Tests replace this."""
+    import docker
+
+    client = docker.from_env(timeout=120)
+    try:
+        specs = {spec.key: spec for spec in image_specs()}
+        return await run_selftest(
+            client=client,
+            python_image=resolve_image_ref(client, specs["python:3.12"].tag),
+            proxy_image=resolve_image_ref(client, specs["proxy:1"].tag),
+            settings=config.sandbox,
+            runs_dir=config.paths.runs_dir,
+        )
+    finally:
+        client.close()
+
+
 @app.command()
-def selftest() -> None:
-    """Check runtime lockdown, sandbox isolation and egress denial."""
-    _not_implemented("selftest")
+def selftest(ctx: typer.Context) -> None:
+    """Check sandbox isolation and egress denial (runtime lockdown: Phase 4)."""
+    config: Config = ctx.obj
+    try:
+        results = asyncio.run(_selftest_results(config))
+    except (ImageError, DockerException) as exc:
+        typer.echo(f"selftest FAILED: cannot start: {exc}")
+        raise typer.Exit(code=ExitCode.FAILED) from exc
+    for result in results:
+        typer.echo(f"{result.status.value.upper():4}  {result.name}: {result.detail}")
+    ok = passed(results)
+    typer.echo("selftest passed" if ok else "selftest FAILED")
+    if not ok:
+        raise typer.Exit(code=ExitCode.FAILED)
 
 
 @bench_app.command("run")

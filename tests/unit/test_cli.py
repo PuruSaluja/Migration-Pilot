@@ -52,7 +52,7 @@ def test_version() -> None:
     assert result.output.startswith("mpilot ")
 
 
-IMPLEMENTED = {"detect"}  # P2-12b: tested in test_cli_detect.py
+IMPLEMENTED = {"detect", "selftest"}  # tested in test_cli_detect.py and test_selftest.py
 STUB_INVOCATIONS = [
     (["run", "--repo", "x", "--goal", "y"], "run"),
     (["status", "r1"], "status"),
@@ -60,7 +60,6 @@ STUB_INVOCATIONS = [
     (["resume", "r1"], "resume"),
     (["cancel", "r1"], "cancel"),
     (["approve", "r1", "--reject", "--reason", "no"], "approve"),
-    (["selftest"], "selftest"),
     (["bench", "run", "suite.yaml", "--systems", "b0,b1"], "bench run"),
     (["bench", "resume", "b1"], "bench resume"),
     (["bench", "report", ".", "--out", "report.md"], "bench report"),

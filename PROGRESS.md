@@ -4,12 +4,18 @@
 Phase 2: Sandbox, detection, baseline (Phase 1 gate passed 2026-11-20)
 
 ## Next task
-[SONNET] P2-19: `mpilot selftest`, sandbox part (§13.1; see its row): passes on this host, fails when gVisor or network isolation is disabled (fault-injected). Read the P2-09 Decisions "For P2-19" note first (Docker 28+, the gateway and DNS checks, `mpilot-egress` ICC off, a plain internal network must fail). P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o can run any time.
+[OPUS] P2-20: the Phase 2 gate (§16.4 P2 DoD, see its row): detection >= 14/15, the baseline gate works, coverage >= 80% on `detect/` and `sandbox/`, no skipped Docker or network tests, `spec-reviewer` approves the sandbox, network and workspace (include `sandbox/selftest.py`, P2-19). P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o can run any time.
 
 ## In progress
 (none)
 
 ## Done
+- P2-19 (2026-12-27): `mpilot selftest`, sandbox part (§13.1). `src/mpilot/sandbox/selftest.py`, the CLI command, docs/architecture.md. Ran on Sonnet 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
+  - Passes on this host (12 checks; the runtime lockdown shows as skipped until P4-10).
+  - Fault-injected in `test_selftest_docker.py`: no gVisor, a "runsc" that is really runc, a networked work container, a plain internal network (with and without the proxy's own refusal), a left-behind network, a queued install that runs after destroy, a destroy that raises, an old engine, a broken probe, `runs/` on the root filesystem. Judging rules in `test_selftest.py`; branch coverage 99% on `selftest.py`; 16 mutation checks, all killed (one first survived: stronger test).
+  - A test found that a crashing `destroy` left the check's installs running; fixed.
+  - **Choices the owner may want to flip:** without gVisor it fails on Linux and only warns on macOS (NFR-10); it checks that the proxy denies unlisted hosts, not that a registry is reachable.
+  - Seen, not touched: two exited busybox containers labelled `mpilot.run_id` from old lifecycle tests (`docker ps -a --filter label=mpilot.run_id`); remove by hand if unwanted.
 - P2-18 (2026-12-26): the baseline coverage run (§11.2 (f), D4). `src/mpilot/verify/coverage.py` (`measure_coverage`, `Coverage`), `verify/sandbox_io.py` (the baseline's file helpers, moved out to share them), `run_baseline` records `Baseline.coverage_pct`, SPEC §11.2 (f) + §20 row, docs/architecture.md. Ran on Sonnet 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
   - Measurable only with a tool the repository installs, only for the detected test command; otherwise `None` with a `coverage not measured: ...` warning. Not measured for a baseline that has problems.
   - **Checked with the real tools** (docker): pytest-cov and `coverage run` (`--cov` alone leaves out files no test imports, `--cov=.` counts them and leaves `.venv` out; a failed threshold still writes the report); vitest 3.2.7 with v8 and istanbul, c8 and nyc (all count an untested file); unittest under coverage 7.18. In the sandbox: py-green (pytest-cov added to it, with `coverage`) and node-green (jest) each record a value between 50 and 100 (each gained one untested function); py-flaky records "not measured".
