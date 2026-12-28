@@ -35,7 +35,7 @@ from docker_helpers import (  # noqa: F401  (fixtures are used by name)
     workspace,
 )
 
-from mpilot.core.errors import PathEscapeError
+from mpilot.core.errors import PathEscapeError, SandboxDestroyedError
 from mpilot.core.types import RunId
 from mpilot.models.artifacts import ArtifactRules
 from mpilot.sandbox import base as sb
@@ -888,3 +888,56 @@ def test_a_freeze_waits_for_a_restart_after_the_sandbox_died_under_a_cancelled_e
 
     run(scenario())
     assert marks["frozen"] >= marks["restarted"]
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("stall", ["before", "after"])
+def test_destroy_during_a_freeze_never_ends_frozen(
+    client: docker.DockerClient,
+    driver: DockerDriver,
+    run_id: RunId,
+    image: str,
+    workspace: Path,
+    run: Runner,
+    monkeypatch: pytest.MonkeyPatch,
+    stall: str,
+    cancel: bool,
+) -> None:
+    """P2-21 (F3): `destroy` is called while the pause is on its way, landing either before
+    the container is removed ("after": the freeze step then succeeds) or too late (it fails).
+    Either way the freeze is refused, its body never runs and `is_frozen` stays false."""
+    box = run(driver.create(make_spec(run_id, image, workspace)))
+    assert isinstance(box, DockerSandbox)
+    real_pause = box._pause
+
+    def slow_pause() -> None:
+        if stall == "before":
+            time.sleep(1.0)
+        real_pause()
+        if stall == "after":
+            time.sleep(1.0)
+
+    monkeypatch.setattr(box, "_pause", slow_pause)
+    bodies: list[bool] = []
+
+    async def host_access() -> None:
+        async with box.frozen():
+            bodies.append(box.is_frozen)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(host_access())
+        await asyncio.sleep(0.4)
+        ending = asyncio.create_task(box.destroy())
+        await asyncio.sleep(0)
+        if cancel:
+            task.cancel()
+        await ending
+        assert box.is_frozen is False
+        with pytest.raises(asyncio.CancelledError if cancel else SandboxDestroyedError):
+            await task
+        assert box.is_frozen is False
+
+    run(scenario())
+    assert bodies == []
+    assert client.containers.list(all=True, filters={"label": f"{LABEL_RUN}={run_id}"}) == []

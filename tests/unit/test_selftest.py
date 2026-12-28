@@ -6,6 +6,8 @@ with its fault injections, is in `test_selftest_docker.py`.
 
 from __future__ import annotations
 
+import errno
+import json
 from typing import Any
 
 import pytest
@@ -135,6 +137,9 @@ def test_a_cut_off_install_container_behind_a_denying_proxy_passes() -> None:
         ({"routes": None}, st.INSTALL_ROUTE),
         ({"routes": []}, st.INSTALL_ROUTE),
         ({"routes6": ["0" * 32 + "/00"]}, st.INSTALL_ROUTE),
+        ({"routes6": None}, st.INSTALL_ROUTE),  # not observed is not "none"
+        ({"ipv6": None}, st.INSTALL_ROUTE),
+        ({"ipv6": ["eth0"]}, st.INSTALL_ROUTE),
         # anything that answers is the host answering, a refusal included
         ({"tcp": host("ECONNREFUSED")}, st.INSTALL_HOST),
         ({"tcp": host("connected")}, st.INSTALL_HOST),
@@ -257,6 +262,38 @@ def test_a_run_without_a_network_has_no_gateway_to_try() -> None:
 
     with pytest.raises(RuntimeError, match="one run network, found 0"):
         st._run_gateway(NoNetworks(), st.new_run_id())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("missing", ["routes6", "ipv6"])
+def test_ipv6_that_was_not_reported_fails(missing: str) -> None:
+    seen = install()
+    del seen[missing]
+    results = st.judge_install(
+        seen, platform="linux", host=[HOST], denials=["host_not_allowlisted"], bridge=[]
+    )
+    assert statuses(results)[st.INSTALL_ROUTE] is Status.FAIL
+
+
+@pytest.mark.parametrize(
+    ("error", "told"), [(FileNotFoundError(), []), (PermissionError(), None), (OSError(), None)]
+)
+def test_the_probe_reports_no_ipv6_only_when_the_kernel_has_none(
+    error: OSError,
+    told: list[str] | None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fake_open(path: str, *args: Any) -> Any:
+        if path in ("/proc/net/if_inet6", "/proc/net/ipv6_route"):
+            raise error
+        if path.startswith("/var/tmp"):  # noqa: S108  (the probe's own write, kept off this host)
+            raise OSError(errno.EROFS, "read-only")
+        return open(path, *args)
+
+    monkeypatch.setattr("sys.argv", ["probe", "{}"])
+    exec(compile(st.PROBE, "probe", "exec"), {"open": fake_open})  # noqa: S102  (our own script)
+    seen = json.loads(capsys.readouterr().out)
+    assert (seen["ipv6"], seen["routes6"]) == (told, told)
 
 
 LINK_LOCAL = "fe80::42:acff:fe14:1"

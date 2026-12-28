@@ -385,6 +385,74 @@ def test_a_cancelled_create_destroys_the_sandbox_it_could_not_return(
     assert not list(spec.workspace_host_path.iterdir()), "a half-taken restore was left"
 
 
+def test_a_cancelled_create_whose_sandbox_cannot_be_destroyed_says_so(
+    monkeypatch: pytest.MonkeyPatch, spec: SandboxSpec, caplog: pytest.LogCaptureFixture
+) -> None:
+    """P2-21 (F2): the container may still run on the workspace, so it is not emptied under
+    it, and the failure travels with the cancellation instead of vanishing."""
+
+    class Box:
+        async def destroy(self) -> None:
+            raise RuntimeError("container x is still there after removal")
+
+    def slow(self: Any, spec: SandboxSpec, *_: Any) -> Any:
+        time.sleep(0.2)
+        return Box()
+
+    monkeypatch.setattr(DockerDriver, "_create", slow)
+    monkeypatch.setattr(DockerDriver, "_restore", slow)
+    driver = DockerDriver(object())  # type: ignore[arg-type]
+    kept = spec.workspace_host_path / "restored"
+    kept.write_text("x")
+
+    async def scenario() -> None:
+        calls = [
+            lambda: driver.create(spec),
+            lambda: driver.restore(spec, None, expected_digest=""),  # type: ignore[arg-type]
+        ]
+        for call in calls:
+            task = asyncio.ensure_future(call())
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await task
+            assert isinstance(caught.value.__cause__, RuntimeError)
+            assert "still there" in " ".join(caught.value.__notes__)
+
+    asyncio.run(scenario())
+    assert kept.exists()
+    assert len([r for r in caplog.records if "still there" in str(r.__dict__)]) == 2
+
+
+def test_a_cancelled_restore_whose_workspace_cannot_be_emptied_says_so(
+    monkeypatch: pytest.MonkeyPatch, spec: SandboxSpec
+) -> None:
+    class Box:
+        async def destroy(self) -> None:
+            pass
+
+    def slow(self: Any, spec: SandboxSpec, *_: Any) -> Any:
+        time.sleep(0.2)
+        return Box()
+
+    def stuck(self: Any) -> None:
+        raise OSError("cannot empty it")
+
+    monkeypatch.setattr(DockerDriver, "_restore", slow)
+    monkeypatch.setattr(HostWorkspace, "clear", stuck)
+    driver = DockerDriver(object())  # type: ignore[arg-type]
+
+    async def scenario() -> None:
+        task = asyncio.ensure_future(driver.restore(spec, None, expected_digest=""))  # type: ignore[arg-type]
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+        assert "cannot empty it" in " ".join(caught.value.__notes__)
+
+    asyncio.run(scenario())
+
+
 def test_hashes_are_unchanged_by_the_cap(tmp_path: Path) -> None:
     data = os.urandom((1 << 20) * 2 + 7)  # over two read chunks
     (tmp_path / "f").write_bytes(data)

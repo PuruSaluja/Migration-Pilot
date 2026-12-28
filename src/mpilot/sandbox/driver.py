@@ -33,13 +33,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import re
 import secrets
 import stat
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -90,6 +91,8 @@ from mpilot.sandbox.network import (
     require_members,
 )
 from mpilot.sandbox.workspace import HostWorkspace
+
+logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
@@ -399,11 +402,17 @@ class DockerSandbox:
         step = self._background(asyncio.to_thread(self._enter_freeze))
         try:
             await asyncio.shield(step)
-        except BaseException:
+        except BaseException as exc:
             # Cancelled or failed: the blocking step may still be running in its thread (a
             # pause about to land). Recover only once it has finished, in one tracked task.
             await asyncio.shield(self._background(self._recover_failed_freeze(step)))
+            if self._ending and isinstance(exc, Exception):  # it went away under the freeze
+                raise SandboxDestroyedError("the sandbox was destroyed") from exc
             raise
+        if self._ending:
+            # `destroy` began while the step ran; FROZEN would undo its BROKEN while it removes
+            # the container (and unpauses it, if it must).
+            raise SandboxDestroyedError("the sandbox was destroyed")
         self._state = _State.FROZEN
         try:
             yield
@@ -1027,6 +1036,13 @@ async def _outcome[T](task: asyncio.Task[T]) -> T | None:
     return task.result()
 
 
+async def _failure(work: Coroutine[Any, Any, None]) -> BaseException | None:
+    """Run `work` to its end, whatever happens to this coroutine; what it raised, if it did."""
+    task = asyncio.ensure_future(work)
+    await _finished(task)
+    return asyncio.CancelledError() if task.cancelled() else task.exception()
+
+
 async def _finished(task: asyncio.Task[Any]) -> None:
     """Wait for `task` to end even if this coroutine is cancelled meanwhile, and mark its
     exception as retrieved (the caller already has it, or is being cancelled)."""
@@ -1131,17 +1147,27 @@ class DockerDriver:
         self, making: Awaitable[DockerSandbox], *, undo: Callable[[], None] | None = None
     ) -> DockerSandbox:
         """The sandbox a thread is making. A cancelled caller never gets the handle, and the
-        thread cannot be stopped, so it is waited for, its sandbox destroyed and `undo` run."""
+        thread cannot be stopped, so it is waited for, its sandbox destroyed and `undo` run.
+        `undo` empties the workspace, so it runs only once the container is gone. What fails
+        here is logged and travels as the cause of the `CancelledError`, with a note."""
         task = asyncio.ensure_future(making)
         try:
             return await asyncio.shield(task)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cancelled:
             await _finished(task)
-            if not task.cancelled() and task.exception() is None:
-                await _finished(asyncio.ensure_future(task.result().destroy()))
-                if undo is not None:
-                    await _finished(asyncio.ensure_future(asyncio.to_thread(undo)))
-            raise
+            if task.cancelled() or task.exception() is not None:
+                raise
+            what = "the sandbox could not be destroyed (`reap` removes it)"
+            failure = await _failure(task.result().destroy())
+            if failure is None and undo is not None:
+                what = "the workspace could not be emptied"
+                failure = await _failure(asyncio.to_thread(undo))
+            if failure is None:
+                raise
+            note = f"after the cancellation {what}: {failure}"
+            logger.error(note)
+            cancelled.add_note(note)
+            raise cancelled from failure
 
     def _preflight(self, spec: SandboxSpec) -> None:
         """What can be refused before touching the workspace: the env and the image."""

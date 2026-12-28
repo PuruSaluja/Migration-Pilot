@@ -105,8 +105,10 @@ try:  # IPv6 routes that are not to this container itself
     with open("/proc/net/ipv6_route") as f:
         rows = [line.split() for line in f if line.split()]
     out["routes6"] = [r[0] + "/" + r[1] for r in rows if r[-1] != "lo" and r[1] == "00"]
-except OSError:
+except FileNotFoundError:
     out["routes6"] = []  # no IPv6 here
+except OSError:
+    out["routes6"] = None
 try:
     with open("/var/tmp/mpilot-selftest", "w") as f:
         f.write("x")
@@ -204,7 +206,7 @@ def _not_reached(seen: Mapping[str, Any], host: str, port: int) -> Iterable[str]
 
 
 def _only_on_link(seen: Mapping[str, Any]) -> Iterable[str]:
-    """No default route and no gateway. A connection that merely times out is not proof: a
+    """No default route, no gateway and no IPv6. A connection that merely times out is not proof: a
     firewall dropping packets looks the same, and would stop being there one day."""
     routes = seen.get("routes")
     if not isinstance(routes, list) or not routes:
@@ -216,8 +218,14 @@ def _only_on_link(seen: Mapping[str, Any]) -> Iterable[str]:
             yield "there is a default route"
         elif gateway != 0:
             yield f"there is a route through a gateway ({route[1]})"
-    if seen.get("routes6"):
-        yield "there is a default IPv6 route"
+    # gVisor shows an empty IPv6 routing table even when there is a default route, so the
+    # addresses count too: without one, no IPv6 route is of any use.
+    for key, what in (("routes6", "a default IPv6 route"), ("ipv6", "an IPv6 address")):
+        found = seen.get(key)
+        if not isinstance(found, list):
+            yield f"whether there is {what} could not be read"
+        elif found:
+            yield f"there is {what} ({', '.join(map(str, found))})"
 
 
 def judge_work(seen: Mapping[str, Any], *, platform: str) -> list[CheckResult]:
