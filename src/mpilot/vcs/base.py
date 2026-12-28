@@ -31,9 +31,10 @@ BRANCH_PREFIX = "mpilot/"
 #: FR-17: escalation branches, pushed by `push_wip_branch` only.
 WIP_BRANCH_PREFIX = "mpilot/wip-"
 NEEDS_HUMAN_LABEL = "needs-human"
-_BRANCH = re.compile(r"^mpilot/[a-z0-9][a-z0-9._-]{0,99}$")
-_GH_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$")
-_SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+# Matched with `fullmatch`: `$` would let a trailing newline through.
+_BRANCH = re.compile(r"mpilot/[a-z0-9][a-z0-9._-]{0,99}")
+_GH_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+_SHA = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 
 #: The run states whose walked tree is recorded as a phase snapshot (§9.5).
 PHASE_SNAPSHOT_STATES = (RunStatus.BUMPED, RunStatus.CODEMODS_APPLIED)
@@ -42,7 +43,7 @@ PHASE_SNAPSHOT_STATES = (RunStatus.BUMPED, RunStatus.CODEMODS_APPLIED)
 def is_mpilot_branch(name: str) -> bool:
     """H1, the local part: `mpilot/<slug>`, lowercase, no `..`, no `.lock` suffix, no
     nested path. The API checks (default, protected, rulesets) come on top (A9)."""
-    return bool(_BRANCH.match(name)) and ".." not in name and not name.endswith(".lock")
+    return bool(_BRANCH.fullmatch(name)) and ".." not in name and not name.endswith(".lock")
 
 
 def phase_ref(state: RunStatus) -> str:
@@ -69,7 +70,7 @@ class RepoRef(_Frozen):
     @field_validator("owner", "name")
     @classmethod
     def _gh_name(cls, v: str) -> str:
-        if not _GH_NAME.match(v) or v in (".", ".."):
+        if not _GH_NAME.fullmatch(v) or v in (".", ".."):
             raise ValueError(f"not a GitHub owner or repo name: {v!r}")
         return v
 
@@ -125,7 +126,7 @@ class BotPrInfo(_Frozen):
     @field_validator("head_sha")
     @classmethod
     def _sha(cls, v: str) -> str:
-        if not _SHA.match(v):
+        if not _SHA.fullmatch(v):
             raise ValueError("head_sha must be a full git object id")
         return v
 

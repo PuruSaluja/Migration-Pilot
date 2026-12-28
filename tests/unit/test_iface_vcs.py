@@ -74,6 +74,7 @@ def test_mpilot_branches(branch: str) -> None:
         "refs/heads/mpilot/x",
         "mpilot/" + "a" * 101,
         "mpilot/-x",
+        "mpilot/x\n",
     ],
 )
 def test_non_mpilot_branches(branch: str) -> None:
@@ -91,7 +92,8 @@ def test_snapshot_ref_names() -> None:
 
 
 @pytest.mark.parametrize(
-    ("owner", "name"), [("", "x"), ("a/b", "x"), ("x", ".."), ("x", "a b"), ("-x", "y")]
+    ("owner", "name"),
+    [("", "x"), ("a/b", "x"), ("x", ".."), ("x", "a b"), ("-x", "y"), ("x", "y\n"), ("x\n", "y")],
 )
 def test_repo_ref_validation(owner: str, name: str) -> None:
     with pytest.raises(ValidationError):
@@ -117,6 +119,8 @@ def test_bot_pr_needs_a_full_sha() -> None:
     vb.BotPrInfo(**kw, head_sha="a" * 40)
     with pytest.raises(ValidationError):
         vb.BotPrInfo(**kw, head_sha="abc")
+    with pytest.raises(ValidationError):
+        vb.BotPrInfo(**kw, head_sha="a" * 40 + "\n")
 
 
 # ---------------------------------------------------------------- credentials and push rules
