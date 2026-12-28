@@ -4,12 +4,16 @@
 Phase 3: Deterministic path (B0, B1) (Phase 2 gate passed 2026-12-27)
 
 ## Next task
-[SONNET] P3-01: registry client for npm and PyPI (see its row). P2-21 (Phase 2 gate follow-ups, [OPUS]) is due before P3-05 and P2-22 (no code runs with the network open, [OPUS]) before P3-07. P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o can run any time.
+[SONNET] P3-02: goal parsing (C3) to `MigrationSpec` (see its row); it uses the P3-01 registry client. P2-21 (Phase 2 gate follow-ups, [OPUS]) is due before P3-05 and P2-22 (no code runs with the network open, [OPUS]) before P3-07. P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o can run any time.
 
 ## In progress
 (none)
 
 ## Done
+- P3-01 (2026-12-27): the registry client (FR-1, §11.4, A8). `src/mpilot/knowledge/registry.py` (`HttpRegistryClient`, `RegistryError`, `UnknownPackageError`) and `knowledge/fetch.py` (`Fetcher`, the §9.3 host-side fetch, which P5 reuses), SPEC §9.3 bullet + §20 row, docs/architecture.md. Ran on Sonnet 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
+  - Tests first, with `respx`, in `test_knowledge_registry.py`; two `network` tests run it against the real registries (`left-pad`, `@types/node`, `six`), passed 2026-12-27. Branch coverage 100% on both modules; 31 mutation checks, all killed (3 first survived: a redirect's cookie, a time without a zone, and an environment proxy, which `respx` cannot show, so that test uses a real local listener).
+  - **Choices the owner may want to flip:** (1) `latest_stable` for npm follows the publisher's `latest` tag, not the highest number; (2) a license is reported only when clearly an SPDX identifier ("BSD" alone, several licenses, free text: unknown), so §11.4 may ask about more packages than strictly needed; (3) the fetch ignores proxy settings from the environment, so a host that reaches the internet only through a proxy cannot look packages up.
+  - For P6 (§11.4 license check on a replacement): `license_spdx` is that of `latest_stable`, not of the version being moved from.
 - P2-20 (2026-12-27): **Phase 2 gate passed.** Fixes and first review on Opus 5.6, the record on Sonnet 5.6 (effort not visible to me; owner to confirm it was high).
   - **The DoD, measured:** detection 14/15 on the labelled fixtures; the baseline gate works on the five fixtures in the real sandbox; line+branch coverage of `detect/` is 90-100% per file and of `sandbox/` 89-100% (80% needed); no Docker or network test skipped (the one skip is `py-tox-only`, a fixture with no detection by design). The freeze mechanism in use under runsc is `pause` (§9.5 asks the gate to record it).
   - **Final run** (network tests on, three groups in parallel, with coverage): 170 + 92 + 4714 passed, 1 skipped, and 1 failed: `test_classifying_a_large_tree_is_fast` (6.8 s against 5 s) under that load; alone it passes in 1.3 s, 4.6 s with coverage, and nothing in `policy/` changed. The pre-push hook runs the suite again without coverage.
@@ -630,7 +634,7 @@ How to read it:
 ### Phase 3: Deterministic path (B0, B1)
 | ID | Tag | Task | Refs | Deps | Acceptance |
 |---|---|---|---|---|---|
-| P3-01 | SONNET | Registry client (npm, PyPI) | FR-1, §11.4 | P2-20 | respx tests: versions sorted; prereleases excluded from latest stable; yanked PyPI release flagged; deprecated npm version flagged; license and `published_at` parsed; 404 → UnknownPackage |
+| P3-01 | SONNET | Registry client (npm, PyPI) | FR-1, §11.4 | P2-20 | respx tests: versions sorted; prereleases excluded from latest stable; yanked PyPI release flagged; deprecated npm version flagged; license and `published_at` parsed; 404 → UnknownPackage | Done 2026-12-27.
 | P3-02 | SONNET | Goal parsing (C3) → MigrationSpec | FR-1 | P3-01 | 20 fixture goals parse to the expected JSON; a missing target becomes latest stable plus a recorded assumption; unknown package → exit 2 |
 | P3-03 | OPUS | Intake: hardened host clone (A2 env and flags), depth ≤ 50, `base_sha`, unauthenticated `repo_info` size check (D8), local paths, mirror creation | FR-2, A2 | P2-20 | > 500 MB refused; a malicious fixture repo's hooks, submodules and LFS filters never run; depth ≤ 50 asserted; `base_sha` recorded |
 | P3-04 | OPUS | Pure §7.4 transition table (with END_CANCELLED), tests first | §7.4 | P2-20 | Every legal edge tested; illegal edges raise; PAUSED_LIMIT returns to the previous state |
