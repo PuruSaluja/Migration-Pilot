@@ -297,6 +297,8 @@ any → END:BUDGET_EXCEEDED | END:ERROR | END:CANCELLED ;  ESCALATED → END:ESC
 ```
 
 **Rules [REC]**
+- **Most states name what is done:** CLONED, ENV_DETECTED, BASELINE_OK, ANALYZED, PLANNED, BUMPED, CODEMODS_APPLIED and PR_OPENED. AWAITING_APPROVAL, REPAIR_LOOP, INTEGRITY_CHECK and REVIEW name what is in progress. So the bump runs in PLANNED, so an unresolvable one escalates from there, and an approved plan returns from AWAITING_APPROVAL to PLANNED. An approving Critic changes no state: the run stays in REVIEW until the PR is open or, with `--no-pr`, until it ends in success.
+- **ESCALATED** can be entered from ENV_DETECTED to REVIEW, except from AWAITING_APPROVAL. Before ENV_DETECTED no repository code has run, so a failure there is `END:ERROR` (which still writes `report.md`). An open PR is never followed by an escalation. "any" in the diagram means every state that has not ended; a pause is also not paused again.
 - **Any edit after INTEGRITY_CHECK** (including a Critic `revise`) re-runs the whole INTEGRITY_CHECK sequence.
 - **A baseline that cannot be judged** (a blocking classifier finding, §11.2; every test that ran sharing its ID with a skipped one, so none is left to judge; or a test command whose output does not name the tests that passed, so there is no `P0`) ends the run as `END:ESCALATED` for the owner. A red repository (a failing stage or test, more than 5% flaky, a timeout, no executed test or no readable result) ends `END:BASELINE_RED`. Neither makes an edit or opens a PR.
 - **Success** is judged only on the final verification run (§9.5) and the mirror commit, and requires all of:
@@ -1291,6 +1293,7 @@ Quality is the metric, not speed. With roughly two-thirds of tasks on Sonnet, ex
 | 2026-12-27 | v1.5 (owner decision): close the egress residual risks rather than accept them: §9.3 gets the fetch-then-install-offline rule, built as P2-22 before the Phase 3 bumps; until then only repositories whose source may become public | Both risks, and publishing to an allowlisted registry, need code running while the network is open. Removing GitHub from the allowlist alone would not stop a leak and would break installs that download binaries |
 | 2026-12-27 | v1.5 (P3-01): §9.3 spells out the host-side knowledge fetch and its first two hosts | FR-6 pointed at a §9.3 allowlist that §9.3 did not define |
 | 2026-12-28 | v1.5 (P3-03): §9.5 intake rules made precise (one commit, no checkout, a local folder's repository never opened by git); FR-2 measures a local folder's stored history, not its working files; `api.github.com` added to the §9.3 host-side fetch for the size check | A local folder's `.git/config` can run commands through git's lazy fetch; `node_modules` is not cloned, so it should not count; GitHub's size also means stored history |
+| 2026-12-28 | v1.5 (P3-04): §7.4 says which states name what is done, that an approved plan returns to PLANNED, and from which states a run may escalate | The diagram left them open. Going from the approval straight to BUMPED would make a crash there resume on a tree that was never bumped |
 
 ---
 

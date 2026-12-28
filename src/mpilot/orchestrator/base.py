@@ -102,7 +102,7 @@ class RunEvent(StrEnum):
     ANALYZED = "analyzed"
     PLANNED = "planned"
     APPROVAL_REQUESTED = "approval_requested"  # --approve-plan (CP-1)
-    PLAN_APPROVED = "plan_approved"
+    PLAN_APPROVED = "plan_approved"  # back to PLANNED: the bump comes next
     PLAN_REJECTED = "plan_rejected"
     BUMPED = "bumped"
     CODEMODS_APPLIED = "codemods_applied"
@@ -110,9 +110,8 @@ class RunEvent(StrEnum):
     VERIFY_GREEN = "verify_green"  # repair loop -> INTEGRITY_CHECK
     INTEGRITY_PASSED = "integrity_passed"
     INTEGRITY_FAILED = "integrity_failed"  # first failure only: back to REPAIR_LOOP
-    CRITIC_APPROVED = "critic_approved"
     CRITIC_REVISE = "critic_revise"  # at most once (FR-15)
-    PR_OPENED = "pr_opened"
+    PR_OPENED = "pr_opened"  # after the Critic approved, which by itself changes no state
     FINISHED = "finished"  # success without a PR (--no-pr), or after PR_OPENED
     ESCALATE = "escalate"  # unresolvable bump, second gate failure, C7, attempt caps, ...
     REPORT_WRITTEN = "report_written"  # ESCALATED -> END_ESCALATED (FR-17)
@@ -138,9 +137,9 @@ class TransitionTable(Protocol):
         The table is pure over (state, event). Counted rules are the driver's, which picks
         the event: a first INTEGRITY_CHECK failure sends INTEGRITY_FAILED, a second ESCALATE
         (`Checkpoint.integrity_failures`); a second Critic revise sends ESCALATE
-        (`critic_revisions`, FR-15); `--no-pr` sends FINISHED from REVIEW. P3-04 decides,
-        tests first, from which states ESCALATE is legal (e.g. escalate-immediately triggers
-        at ENV_DETECTED or during the baseline)."""
+        (`critic_revisions`, FR-15); `--no-pr` sends FINISHED from REVIEW, after the Critic
+        approved. ESCALATE is legal from ENV_DETECTED to REVIEW, except while waiting for an
+        approval (`orchestrator/states.py`)."""
         ...
 
     def events_from(self, state: RunStatus) -> frozenset[RunEvent]:

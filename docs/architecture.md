@@ -564,6 +564,8 @@ class TransitionTable(Protocol):                     # pure §7.4 table (P3-04)
     def events_from(self, state: RunStatus) -> frozenset[RunEvent]: ...   # IllegalTransition otherwise
     # pure over (state, event); `paused_at` only with RESUMED. Counted rules are the driver's, which
     # picks the event: second gate failure or second Critic revise -> ESCALATE; --no-pr -> FINISHED
+    # `RunTransitions` (orchestrator/states.py, P3-04). PLAN_APPROVED returns to PLANNED (the bump runs
+    # there); an approving Critic has no event; ESCALATE from ENV_DETECTED to REVIEW, not while awaiting
 
 class Orchestrator(Protocol):
     async def start(self, req: RunRequest) -> RunId: ...
