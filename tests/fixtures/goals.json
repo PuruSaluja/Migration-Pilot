@@ -1,0 +1,418 @@
+[
+ {
+  "goal": "upgrade react to 18",
+  "ecosystem": "node",
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "node",
+   "packages": [
+    {
+     "name": "react",
+     "from_range": null,
+     "to_version": "18",
+     "replaces": null
+    }
+   ],
+   "goal_text": "upgrade react to 18",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "Upgrade React 17 → 18",
+  "ecosystem": "node",
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "node",
+   "packages": [
+    {
+     "name": "react",
+     "from_range": "17",
+     "to_version": "18",
+     "replaces": null
+    }
+   ],
+   "goal_text": "Upgrade React 17 → 18",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "upgrade react, react-dom and @types/react to 18",
+  "ecosystem": "node",
+  "expected": {
+   "kind": "family_bump",
+   "ecosystem": "node",
+   "packages": [
+    {
+     "name": "react",
+     "from_range": null,
+     "to_version": "18",
+     "replaces": null
+    },
+    {
+     "name": "react-dom",
+     "from_range": null,
+     "to_version": "18",
+     "replaces": null
+    },
+    {
+     "name": "@types/react",
+     "from_range": null,
+     "to_version": "18",
+     "replaces": null
+    }
+   ],
+   "goal_text": "upgrade react, react-dom and @types/react to 18",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "bump lodash from 4.17.15 to 4.17.21.",
+  "ecosystem": "node",
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "node",
+   "packages": [
+    {
+     "name": "lodash",
+     "from_range": "4.17.15",
+     "to_version": "4.17.21",
+     "replaces": null
+    }
+   ],
+   "goal_text": "bump lodash from 4.17.15 to 4.17.21.",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "update express",
+  "ecosystem": "node",
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "node",
+   "packages": [
+    {
+     "name": "express",
+     "from_range": null,
+     "to_version": "5.1.0",
+     "replaces": null
+    }
+   ],
+   "goal_text": "update express",
+   "assumptions": [
+    "no target given for express: latest stable is 5.1.0"
+   ]
+  }
+ },
+ {
+  "goal": "please upgrade the jest package to the latest",
+  "ecosystem": "node",
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "node",
+   "packages": [
+    {
+     "name": "jest",
+     "from_range": null,
+     "to_version": "29.7.0",
+     "replaces": null
+    }
+   ],
+   "goal_text": "please upgrade the jest package to the latest",
+   "assumptions": [
+    "no target given for jest: latest stable is 29.7.0"
+   ]
+  }
+ },
+ {
+  "goal": "migrate Jest 27 -> 29",
+  "ecosystem": "node",
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "node",
+   "packages": [
+    {
+     "name": "jest",
+     "from_range": "27",
+     "to_version": "29",
+     "replaces": null
+    }
+   ],
+   "goal_text": "migrate Jest 27 -> 29",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "replace moment with date-fns",
+  "ecosystem": "node",
+  "expected": {
+   "kind": "replace",
+   "ecosystem": "node",
+   "packages": [
+    {
+     "name": "date-fns",
+     "from_range": null,
+     "to_version": "3.6.0",
+     "replaces": "moment"
+    }
+   ],
+   "goal_text": "replace moment with date-fns",
+   "assumptions": [
+    "no target given for date-fns: latest stable is 3.6.0"
+   ]
+  }
+ },
+ {
+  "goal": "migrate from moment to dayjs",
+  "ecosystem": "node",
+  "expected": {
+   "kind": "replace",
+   "ecosystem": "node",
+   "packages": [
+    {
+     "name": "dayjs",
+     "from_range": null,
+     "to_version": "1.11.13",
+     "replaces": "moment"
+    }
+   ],
+   "goal_text": "migrate from moment to dayjs",
+   "assumptions": [
+    "no target given for dayjs: latest stable is 1.11.13"
+   ]
+  }
+ },
+ {
+  "goal": "upgrade react",
+  "ecosystem": "node",
+  "flags": {
+   "to": "18.2.0"
+  },
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "node",
+   "packages": [
+    {
+     "name": "react",
+     "from_range": null,
+     "to_version": "18.2.0",
+     "replaces": null
+    }
+   ],
+   "goal_text": "upgrade react",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "migrate Pydantic v1 → v2",
+  "ecosystem": "python",
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "python",
+   "packages": [
+    {
+     "name": "pydantic",
+     "from_range": "1",
+     "to_version": "2",
+     "replaces": null
+    }
+   ],
+   "goal_text": "migrate Pydantic v1 → v2",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "upgrade SQLAlchemy 1.4 to 2.0",
+  "ecosystem": "python",
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "python",
+   "packages": [
+    {
+     "name": "sqlalchemy",
+     "from_range": "1.4",
+     "to_version": "2.0",
+     "replaces": null
+    }
+   ],
+   "goal_text": "upgrade SQLAlchemy 1.4 to 2.0",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "upgrade numpy to 2.x",
+  "ecosystem": "python",
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "python",
+   "packages": [
+    {
+     "name": "numpy",
+     "from_range": null,
+     "to_version": "2",
+     "replaces": null
+    }
+   ],
+   "goal_text": "upgrade numpy to 2.x",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "bump pytest to v8",
+  "ecosystem": "python",
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "python",
+   "packages": [
+    {
+     "name": "pytest",
+     "from_range": null,
+     "to_version": "8",
+     "replaces": null
+    }
+   ],
+   "goal_text": "bump pytest to v8",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "upgrade django from 4.2 to 5.2",
+  "ecosystem": "python",
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "python",
+   "packages": [
+    {
+     "name": "django",
+     "from_range": "4.2",
+     "to_version": "5.2",
+     "replaces": null
+    }
+   ],
+   "goal_text": "upgrade django from 4.2 to 5.2",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "migrate requests to httpx",
+  "ecosystem": "python",
+  "expected": {
+   "kind": "replace",
+   "ecosystem": "python",
+   "packages": [
+    {
+     "name": "httpx",
+     "from_range": null,
+     "to_version": "0.28.1",
+     "replaces": "requests"
+    }
+   ],
+   "goal_text": "migrate requests to httpx",
+   "assumptions": [
+    "no target given for httpx: latest stable is 0.28.1"
+   ]
+  }
+ },
+ {
+  "goal": "replace requests with httpx 0.27",
+  "ecosystem": "python",
+  "expected": {
+   "kind": "replace",
+   "ecosystem": "python",
+   "packages": [
+    {
+     "name": "httpx",
+     "from_range": null,
+     "to_version": "0.27",
+     "replaces": "requests"
+    }
+   ],
+   "goal_text": "replace requests with httpx 0.27",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "remove deprecated pandas APIs",
+  "ecosystem": "python",
+  "expected": {
+   "kind": "deprecation",
+   "ecosystem": "python",
+   "packages": [
+    {
+     "name": "pandas",
+     "from_range": null,
+     "to_version": "2.2.3",
+     "replaces": null
+    }
+   ],
+   "goal_text": "remove deprecated pandas APIs",
+   "assumptions": [
+    "no target given for pandas: latest stable is 2.2.3"
+   ]
+  }
+ },
+ {
+  "goal": "fix numpy deprecation warnings for 2",
+  "ecosystem": "python",
+  "expected": {
+   "kind": "deprecation",
+   "ecosystem": "python",
+   "packages": [
+    {
+     "name": "numpy",
+     "from_range": null,
+     "to_version": "2",
+     "replaces": null
+    }
+   ],
+   "goal_text": "fix numpy deprecation warnings for 2",
+   "assumptions": []
+  }
+ },
+ {
+  "goal": "get us off the old date library",
+  "ecosystem": "node",
+  "flags": {
+   "replace": "moment=date-fns",
+   "to": "3"
+  },
+  "expected": {
+   "kind": "replace",
+   "ecosystem": "node",
+   "packages": [
+    {
+     "name": "date-fns",
+     "from_range": null,
+     "to_version": "3",
+     "replaces": "moment"
+    }
+   ],
+   "goal_text": "get us off the old date library",
+   "assumptions": [
+    "the goal text was not understood; the flags say what to do"
+   ]
+  }
+ },
+ {
+  "goal": "upgrade react to 17",
+  "ecosystem": "node",
+  "flags": {
+   "to": "18"
+  },
+  "expected": {
+   "kind": "bump",
+   "ecosystem": "node",
+   "packages": [
+    {
+     "name": "react",
+     "from_range": null,
+     "to_version": "18",
+     "replaces": null
+    }
+   ],
+   "goal_text": "upgrade react to 17",
+   "assumptions": [
+    "--to 18 overrides 17 in the goal"
+   ]
+  }
+ }
+]
