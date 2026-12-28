@@ -72,6 +72,9 @@ def lease_for(store: Any, run_id: RunId = RUN) -> Lease:
 
 def run(**update: Any) -> d.Run:
     base: dict[str, Any] = {"status": RunStatus.REPAIR_LOOP, "paused_at_state": None}
+    if "approval_required" in update:  # the two always agree
+        asked = sample(d.RunRequest, approve_plan=update["approval_required"])
+        base["request"] = asked
     return sample(d.Run, **{**base, **update})
 
 

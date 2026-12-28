@@ -25,6 +25,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 from mpilot.agents.router import RoutingCounters, StickyState
 from mpilot.core.types import (
     AttemptId,
+    FailureCategory,
     LLMCallId,
     Outcome,
     Role,
@@ -72,6 +73,14 @@ class InFlightCall(StateModel):
     step_id: StepId | None = None
     tool_calls_done: tuple[ToolCallId, ...] = ()
     summary: str = ""  # what those tool calls did, for the restarted call's prompt
+
+
+class EscalationCause(StateModel):
+    """Why the run was given up (§7.4), for the report (FR-17). In the checkpoint, so a crash
+    before the report is written loses nothing."""
+
+    category: FailureCategory
+    reason: str = Field(min_length=1)
 
 
 class BudgetState(StateModel):
@@ -135,6 +144,11 @@ class Checkpoint(StateModel):
     export_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     #: Why the run ended (set only in a terminal state); copied to `Run.terminal_reason`.
     terminal_reason: str | None = None
+    #: The run ended because of what the user gave; copied to `Run.input_error` (exit 2).
+    input_error: bool = False
+    #: Set from ESCALATED on: always there and in END_ESCALATED, and kept if the run ends in
+    #: another way from there.
+    escalation: EscalationCause | None = None
     integrity_failures: NonNegInt = 0  # §7.4: one failure -> REPAIR_LOOP, a second -> ESCALATED
     critic_revisions: NonNegInt = 0  # FR-15: at most one revise loop
 
@@ -181,6 +195,14 @@ class Checkpoint(StateModel):
             raise ValueError("at most one Critic revise loop (FR-15)")
         if self.terminal_reason is not None and not self.status.is_terminal:
             raise ValueError("terminal_reason is set only in a terminal state")
+        if self.input_error and self.status is not RunStatus.END_ERROR:
+            raise ValueError("input_error is set only in END_ERROR")
+        given_up = (RunStatus.ESCALATED, RunStatus.END_ESCALATED)
+        state = self.paused_at_state or self.status
+        if state in given_up and self.escalation is None:
+            raise ValueError("an escalated run records why (FR-17)")
+        if self.escalation is not None and not (state in given_up or state.is_terminal):
+            raise ValueError("escalation is set only once the run was given up")
         signatures = [e.signature for e in self.failure_history]
         if len(signatures) != len(set(signatures)):
             raise ValueError("failure_history has one entry per signature")
@@ -311,6 +333,43 @@ def _after[R: (LLMCall, ToolCall)](rows: Sequence[R], mark: str | None, kind: st
     return list(rows[ids.index(mark) + 1 :])
 
 
+def _counted(
+    cp: Checkpoint, new_llm: Sequence[LLMCall], new_tools: Sequence[ToolCall]
+) -> dict[str, Any]:
+    """The `Checkpoint` fields that fold rows after `cp`'s marks into its scope's routing
+    counters and move the marks past them. `ValueError` for a row of another unit."""
+    if not (new_llm or new_tools):
+        return {}
+    counters = cp.routing.get(cp.scope, RoutingCounters())
+    for tool_row in new_tools:
+        if tool_row.attempt_id != cp.attempt_id:
+            raise ValueError(f"tool call {tool_row.id} is from another attempt")
+        counters = counters.after_tool_call(tool_row)
+    for row in new_llm:
+        if (row.step_id, row.attempt_id) != (cp.step_id, cp.attempt_id):
+            raise ValueError(f"{row.id} is from another step or attempt")
+        counters = counters.after_call(row)
+    fields: dict[str, Any] = {"routing": {**cp.routing, cp.scope: counters}}
+    if new_tools:
+        fields["last_tool_call_id"] = new_tools[-1].id
+    if new_llm:
+        fields["last_llm_call_id"] = new_llm[-1].id
+    return fields
+
+
+def leaving_unit(
+    cp: Checkpoint, calls: Sequence[LLMCall], tool_calls: Sequence[ToolCall]
+) -> dict[str, Any]:
+    """What a checkpoint that leaves `cp`'s unit of work must set, so that no row after its
+    marks stays behind: the next unit's resume would meet a row that is not its own. Empty if
+    every row is folded in already."""
+    return _counted(
+        cp,
+        _after(calls, cp.last_llm_call_id, "LLMCall"),
+        _after(tool_calls, cp.last_tool_call_id, "ToolCall"),
+    )
+
+
 def resume_point(
     cp: Checkpoint,
     calls: Sequence[LLMCall],
@@ -324,8 +383,8 @@ def resume_point(
     Protocol it relies on: a checkpoint names a role call in `in_flight` before the runtime
     is invoked; its row is written when it ends, then a checkpoint that folds the row in
     (`completed_calls`, routing counters, `last_llm_call_id`). Tool calls likewise: row, then
-    a checkpoint with `last_tool_call_id`. Every state change writes a checkpoint, so rows
-    after the high-water marks belong to `cp`'s unit.
+    a checkpoint with `last_tool_call_id`. The checkpoint that leaves a unit folds in whatever
+    is left (`leaving_unit`), so rows after the high-water marks belong to `cp`'s unit.
 
     1. Reconcile: fold rows after the marks into `routing[cp.scope]` (denials, schema-invalid
        answers, confidences), so a crash between a row and its checkpoint loses no router
@@ -364,15 +423,8 @@ def resume_point(
         if not listed.finished:
             raise ValueError(f"checkpoint lists {call_id} as completed, but it hit a limit")
         done.append(check(listed))
-    counters = cp.routing.get(cp.scope, RoutingCounters())
-    for tool_row in new_tools:
-        if tool_row.attempt_id != cp.attempt_id:
-            raise ValueError(f"tool call {tool_row.id} is from another attempt")
-        counters = counters.after_tool_call(tool_row)
+    folded = _counted(cp, new_llm, new_tools)
     for row in new_llm:
-        if (row.step_id, row.attempt_id) != (cp.step_id, cp.attempt_id):
-            raise ValueError(f"{row.id} is from another step or attempt")
-        counters = counters.after_call(row)
         if row.parent_call_id is None and row.finished and row.id not in cp.completed_calls:
             done.append(check(row))
     in_flight = cp.in_flight
@@ -394,11 +446,8 @@ def resume_point(
         "at": at,
         "completed_calls": tuple(c.id for c in done),
         "in_flight": in_flight,
-        "last_tool_call_id": new_tools[-1].id if new_tools else cp.last_tool_call_id,
-        "last_llm_call_id": new_llm[-1].id if new_llm else cp.last_llm_call_id,
+        **folded,
     }
-    if new_tools or new_llm:
-        update["routing"] = {**cp.routing, cp.scope: counters}
     reconciled = Checkpoint.model_validate({**cp.model_dump(), **update})
     if cp.status is RunStatus.PAUSED_LIMIT:
         return ResumePoint(checkpoints=(reconciled,), completed=tuple(done), restart=in_flight)

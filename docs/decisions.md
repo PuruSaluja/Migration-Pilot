@@ -176,6 +176,8 @@ Add `END_CANCELLED` to §7.4 (`mpilot cancel` exists, but there is no state for 
 
 With `--approve-plan`, `mpilot run` blocks in AWAITING_APPROVAL. If interrupted it exits 130, and `mpilot approve` continues the run. A matrix test covers every row.
 
+An input error found only once the run exists (a repository or package that does not exist) ends it END_ERROR with `Run.input_error` set, and exits 2 (P3-05b, 2026-12-28).
+
 **C7 "Escalate immediately" cases (§7.4).**
 These go straight to ESCALATED with the matching category:
 - the proxy returns 401/403 from a registry (private-registry auth)

@@ -15,7 +15,7 @@
 [budget]                    # NFR-1, NFR-2, NFR-3
 max_turns = 300
 max_tokens = 8000000
-max_minutes = 120           # wall clock per run, excluding time paused on a usage limit
+max_minutes = 120           # wall clock per run, without usage-limit pauses and approval waits
 suite_timeout_minutes = 20  # per full-suite execution
 max_attempts_step = 6
 max_attempts_run = 40
@@ -28,6 +28,9 @@ max_lines = 1500
 parallel = 1
 seeds = 1
 batch_size = 3
+
+[driver]                    # §10.1
+lease_ttl_s = 60            # after a crash, wait this long before another process may resume the run
 
 [sandbox]                   # §9.3
 cpus = 4

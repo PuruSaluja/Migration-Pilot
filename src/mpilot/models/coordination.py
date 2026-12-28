@@ -258,7 +258,7 @@ class Renewal(_Frozen):
 
 
 #: `Run` fields only a checkpoint may change.
-CHECKPOINT_OWNED = ("status", "paused_at_state", "spent", "terminal_reason")
+CHECKPOINT_OWNED = ("status", "paused_at_state", "spent", "terminal_reason", "input_error")
 
 
 #: `Run` fields a plan is made for. They are fixed with the plan: from the moment the run waits
@@ -271,6 +271,8 @@ def run_change_problem(stored: Run, new: Run, control: RunControl) -> str | None
     """Why `save_run` may not replace `stored` with `new`."""
     if stored.approval_required != new.approval_required:
         return "approval_required is fixed when the run is created (CP-1)"
+    if stored.request != new.request:
+        return "the request is fixed when the run is created"
     changed = [f for f in CHECKPOINT_OWNED if getattr(stored, f) != getattr(new, f)]
     if changed:
         return f"{', '.join(changed)} change only through a checkpoint (it is authoritative)"
@@ -283,8 +285,8 @@ def run_change_problem(stored: Run, new: Run, control: RunControl) -> str | None
 
 
 def run_following(run: Run, cp: Checkpoint) -> Run:
-    """`run` with the fields the checkpoint owns taken from `cp`: status, paused state, spent
-    and terminal reason (the checkpoint is authoritative)."""
+    """`run` with the fields the checkpoint owns taken from `cp`: status, paused state, spent,
+    terminal reason and input error (the checkpoint is authoritative)."""
     return Run.model_validate(
         {
             **run.model_dump(),
@@ -292,5 +294,6 @@ def run_following(run: Run, cp: Checkpoint) -> Run:
             "paused_at_state": cp.paused_at_state,
             "spent": cp.budget.spent.model_dump(),
             "terminal_reason": cp.terminal_reason,
+            "input_error": cp.input_error,
         }
     )

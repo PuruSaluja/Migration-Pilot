@@ -10,12 +10,11 @@ the BudgetManager (P4-16), the RunStore on SQLite WAL (P1-09, P1-10), the event 
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import AsyncIterator, Sequence
 from enum import StrEnum
 from typing import Any, Protocol, Self, TypeVar, runtime_checkable
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from mpilot.agents.runtime import BudgetGuard
@@ -26,7 +25,6 @@ from mpilot.models.coordination import Lease, Renewal, RunControl
 from mpilot.models.domain import (
     Attempt,
     Baseline,
-    Budgets,
     CriticVerdict,
     EvalResult,
     IntegrityReport,
@@ -37,6 +35,7 @@ from mpilot.models.domain import (
     PullRequest,
     RoutingDecision,
     Run,
+    RunRequest,
     TestResult,
     ToolCall,
 )
@@ -47,51 +46,7 @@ class _Frozen(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-_FULL_SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
-#: Starts with a letter or digit (never `-`), no control characters, spaces or
-#: `~ ^ : ? * [ \`, no trailing `/` or `.`.
-_SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}(?<![./])$")
-
-
 # ---------------------------------------------------------------- requests and the state machine
-
-
-class RunRequest(_Frozen):
-    """One `mpilot run` (§13.1) or `POST /runs` (§13.2), after config and CLI are merged."""
-
-    repo: str = Field(min_length=1)  # a GitHub URL or a local path (FR-2)
-    goal: str | None = None  # free text (FR-1, C3)
-    package: str | None = None
-    from_version: str | None = None
-    to_version: str | None = None
-    replace: tuple[str, str] | None = None  # --replace X=Y
-    ref: str | None = None  # branch, tag or full SHA to clone at (FR-2); None = default branch
-    test_cmd: str | None = None  # --test-cmd override (FR-3: always wins)
-    bot_pr_url: str | None = None  # FR-19: fix a red Renovate/Dependabot PR
-    approve_plan: bool = False  # CP-1
-    open_pr: bool = True  # False = --no-pr
-    pr_on_failure: bool = False  # FR-17
-    system: str = "full"  # full, b0, b1, b2, b3 or an ablation name (§14.6)
-    budgets: Budgets
-
-    @field_validator("ref")
-    @classmethod
-    def _ref(cls, v: str | None) -> str | None:
-        """It reaches host git at intake, so it must never read as an option: a full hex SHA,
-        or a name `git check-ref-format` accepts. P3-03 still passes it after `--`."""
-        if v is None or _FULL_SHA.fullmatch(v):
-            return v
-        if not _SAFE_REF.fullmatch(v) or ".." in v or "//" in v or "@{" in v or v.endswith(".lock"):
-            raise ValueError(f"not a safe git ref: {v!r}")
-        return v
-
-    @model_validator(mode="after")
-    def _check(self) -> Self:
-        if not (self.goal or self.package or self.bot_pr_url):
-            raise ValueError("a run needs a goal, a --package or a bot PR URL")
-        if self.pr_on_failure and not self.open_pr:
-            raise ValueError("--pr-on-failure contradicts --no-pr")
-        return self
 
 
 class RunEvent(StrEnum):
@@ -165,7 +120,11 @@ class Orchestrator(Protocol):
     after taking the lease, and releases it on PAUSED_LIMIT, on leaving a wait in
     AWAITING_APPROVAL, or on any other stop short of a terminal state (a terminal
     checkpoint releases it itself). Every write carries the lease, so a driver that lost it
-    can write nothing. The CLI, the REST API and the UI are all such processes."""
+    can write nothing. The CLI, the REST API and the UI are all such processes.
+
+    The sandbox is gone before the checkpoint that ends or pauses the run is written. An
+    interrupted process, or one that fails while reaping, restoring or exporting, releases the
+    lease and leaves the run where it was: that never ends a run. `RunDriver` (`machine.py`)."""
 
     async def start(self, req: RunRequest) -> RunId:
         """Validate and record a new run in INIT. Input errors raise InputError (exit 2)
@@ -193,7 +152,8 @@ class Orchestrator(Protocol):
 
     async def decide_plan(self, run_id: RunId, *, approve: bool, reason: str | None) -> None:
         """`mpilot approve` (CP-1). Records the decision (`RunStore.request_plan_decision`:
-        only in AWAITING_APPROVAL, only once). A live driver waiting in AWAITING_APPROVAL
+        only in AWAITING_APPROVAL, only once; giving the same answer again applies the recorded
+        one, if that failed before). A live driver waiting in AWAITING_APPROVAL
         reads it from its heartbeat's `Renewal.control` and applies it; with no live driver
         this process takes the lease and applies it itself: approve -> continue driving,
         reject -> END_REJECTED. The store refuses leaving AWAITING_APPROVAL without the

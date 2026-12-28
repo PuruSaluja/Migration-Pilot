@@ -36,10 +36,11 @@ from mpilot.models.coordination import (
     RunControl,
     check_fence,
     renew,
+    run_change_problem,
     take_lease,
     transition_problems,
 )
-from mpilot.models.state import BudgetState, Checkpoint
+from mpilot.models.state import BudgetState, Checkpoint, EscalationCause
 from mpilot.models.store import SqliteRunStore
 from mpilot.orchestrator.base import RunStore
 from mpilot.testing.infra_doubles import MemoryStore
@@ -72,6 +73,8 @@ def state(seq: int, status: RunStatus = RunStatus.REPAIR_LOOP, **over: Any) -> C
         "status": status,
         "budget": BudgetState(spent=d.Spent(turns=seq, input_tokens=10 * seq)),
     }
+    if status in (RunStatus.ESCALATED, RunStatus.END_ESCALATED):
+        base["escalation"] = EscalationCause(category="NO_PROGRESS", reason="stuck")
     if status is RunStatus.PAUSED_LIMIT:
         base |= {
             "paused_at_state": RunStatus.REPAIR_LOOP,
@@ -771,3 +774,48 @@ def test_a_crashed_driver_meets_the_cancel_when_it_resumes(db: Path) -> None:
         assert s.get_run(RUN).status is RunStatus.END_CANCELLED
     finally:
         s.close()
+
+
+# ---------------------------------------------------------------- what P3-05b records
+
+
+def test_the_request_is_fixed_when_the_run_is_created(store: RunStore) -> None:
+    store.create_run(run())
+    held = store.acquire_lease(RUN, "mpilot run", ttl_s=TTL)
+    asked = store.get_run(RUN).request
+    other = asked.model_copy(update={"open_pr": not asked.open_pr})
+    with pytest.raises(StoreError, match="request is fixed"):
+        store.save_run(store.get_run(RUN).model_copy(update={"request": other}), lease=held)
+    assert store.get_run(RUN).request == asked
+
+
+def test_input_error_comes_from_the_checkpoint_only(store: RunStore) -> None:
+    store.create_run(run())
+    held = store.acquire_lease(RUN, "mpilot run", ttl_s=TTL)
+    store.checkpoint(state(1, RunStatus.END_ERROR, input_error=True), lease=held)
+    assert store.get_run(RUN).input_error is True
+
+
+def test_save_run_may_not_set_input_error() -> None:
+    ended = run(status=RunStatus.END_ERROR)
+    problem = run_change_problem(
+        ended, ended.model_copy(update={"input_error": True}), RunControl(run_id=RUN)
+    )
+    assert "input_error change only through a checkpoint" in (problem or "")
+
+
+def test_input_error_goes_with_end_error() -> None:
+    with pytest.raises(ValidationError, match="only in END_ERROR"):
+        state(1, RunStatus.END_CANCELLED, input_error=True)
+
+
+def test_an_escalation_has_a_cause_and_nothing_before_it_does() -> None:
+    cause = EscalationCause(category="NO_PROGRESS", reason="stuck")
+    for given_up in (RunStatus.ESCALATED, RunStatus.END_ESCALATED):
+        with pytest.raises(ValidationError, match="records why"):
+            state(1, given_up, escalation=None)
+    state(1, RunStatus.END_CANCELLED, escalation=cause)  # cancelled while the report was written
+    with pytest.raises(ValidationError, match="only once the run was given up"):
+        state(1, RunStatus.REVIEW, escalation=cause)
+    with pytest.raises(ValidationError):
+        EscalationCause(category="NO_PROGRESS", reason="")

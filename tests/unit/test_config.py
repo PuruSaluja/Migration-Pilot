@@ -47,6 +47,7 @@ SPEC_DEFAULTS: dict[str, Any] = {
     "bench.parallel": 1,
     "bench.seeds": 1,
     "bench.batch_size": 3,  # §13.1
+    "driver.lease_ttl_s": 60,  # §10.1
     # §9.3
     "sandbox.cpus": 4,
     "sandbox.memory_gb": 8,
@@ -417,6 +418,7 @@ def _perturbed(value: Any, annotation: Any) -> Any:
 
 
 _HOST_LOCAL = {
+    ("driver", "lease_ttl_s"),
     ("github", "token_file"),
     ("paths", "runs_dir"),
     ("paths", "db_path"),
@@ -450,6 +452,7 @@ def test_config_hash_ignores_host_local_paths(tmp_path: Path) -> None:
             "MPILOT_GITHUB__TOKEN_FILE": "/elsewhere/token",
             "MPILOT_PATHS__RUNS_DIR": "/mnt/other/runs",
             "MPILOT_PATHS__DB_PATH": "/mnt/other/db.sqlite",
+            "MPILOT_DRIVER__LEASE_TTL_S": "90",
         }
     )
     assert other != base

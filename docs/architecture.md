@@ -30,8 +30,9 @@ src/mpilot/
                tables.py (SQLAlchemy, P1-09), migrate.py + migrations/ (Alembic, shipped in the
                package, no alembic.ini), store.py (RunStore impl, P1-10)
   config.py    settings + NFR-12 validation + config_hash
-  orchestrator/ base.py (interfaces), states.py (pure transition table), machine.py, budget.py,
-               checkpoint.py, loop.py
+  orchestrator/ base.py (interfaces), states.py (pure transition table), machine.py (the driver),
+               context.py (what a state's handler gets and returns), watch.py (lease heartbeat),
+               events.py, budget.py, checkpoint.py, loop.py
   agents/      runtime.py, sdk_runtime.py, messages_runtime.py, fake_runtime.py, cassette.py,
                router.py, roles/<role>.py, prompts/<role>.md, schemas.py
   tools/       base.py (Tool, ToolHost), files.py, search.py, exec.py, knowledge.py, mcp_server.py
@@ -66,7 +67,9 @@ class StopReason(StrEnum): COMPLETED; SCHEMA_INVALID; MAX_TURNS; BUDGET_STOP; TO
     # cancellation is asyncio.CancelledError. Lives here so models/domain.py can use it
 class NetworkMode(StrEnum): NONE = "none"; REGISTRY = "registry"
 class ExitCode(IntEnum): SUCCESS=0; FAILED=1; INPUT_ERROR=2; BASELINE_RED=3; BUDGET_EXCEEDED=4; PAUSED=5
-def exit_code_for(status: RunStatus) -> ExitCode: ...              # C6 matrix: every terminal state + PAUSED_LIMIT (5);
+def exit_code_for(status: RunStatus, *, input_error: bool = False) -> ExitCode: ...
+                                                                  # C6 matrix: every terminal state + PAUSED_LIMIT (5);
+                                                                  # END_ERROR with Run.input_error is 2;
                                                                   # the CLI returns 130 when interrupted in AWAITING_APPROVAL
 
 @dataclass(frozen=True)
@@ -550,7 +553,8 @@ Test doubles: `AllowListCredentials`, `RecordingVcs`.
 ## 10. Orchestrator, state, store, budgets, events (`orchestrator/base.py`, `models/state.py`)
 
 ```python
-class RunRequest(BaseModel, frozen=True):            # mpilot run / POST /runs, after config merge
+class RunRequest(DomainModel, frozen=True):          # models/domain.py; mpilot run / POST /runs, after config
+                                                     # merge. Kept as Run.request, fixed at creation
     repo: str; goal: str | None; package: str | None; from_version: str | None; to_version: str | None
     replace: tuple[str, str] | None; ref: str | None    # branch, tag or pinned SHA (FR-2); validated so
                                                      # it can never read as a git option
@@ -580,6 +584,37 @@ class Orchestrator(Protocol):
     async def cancel(self, run_id: RunId) -> None: ...
         # records the request (durable); no-op if ended; no live driver -> take the lease, reap,
         # END_CANCELLED; a live one -> wait until the run ends or its lease expires, then take over
+
+# orchestrator/machine.py (P3-05b): the implementation. Every method that drives does the same thing:
+# lease -> heartbeat -> bench.reap() -> resume_point -> handler per state until it stops.
+class RunDriver[B: Workbench]:
+    def __init__(self, store, handlers: Mapping[RunStatus, Handler[B]], *, open_bench: Callable[[Run], B],
+                 budget_for: Callable[[Run, BudgetState], BudgetManager], config_hash, table, clock,
+                 lease_ttl_s=60.0 ([driver] lease_ttl_s), poll_s, grace_s, teardown_s, wait_for_approval=True,
+                 holder): ...
+    # The driver, not a handler: approvals (from PLANNED, so the bump cannot start unapproved), pauses,
+    # endings, cancel, the "once" rules, the time cap (not in PR_OPENED, ESCALATED, AWAITING_APPROVAL).
+    # Teardown, then the ending or pausing checkpoint, under the lease. Errors: UsageLimitError -> pause;
+    # BudgetExceededError -> END_BUDGET_EXCEEDED; AttemptCapError -> ESCALATED; InputError -> END_ERROR +
+    # input_error; anything else END_ERROR. An error in reap/restore/export, or Ctrl-C, leaves the run
+    # resumable; LeaseLostError writes nothing and reaps nothing. A recorded cancel is looked for before
+    # `resume_point`, so it works even where rows and checkpoint disagree. APPROVAL_REQUESTED can be lost
+    # (it follows the checkpoint): clients go by the state.
+def check_request(req: RunRequest) -> RunRequest: ...   # InputError; a local folder becomes absolute
+
+# orchestrator/context.py
+class StepResult: event: RunEvent; reason; category (exactly with ESCALATE); changes (HANDLER_FIELDS); rows
+class Workbench(Protocol):                           # a run's sandbox, workspace and mirror in one process
+    async def reap(self) -> None: ...                # whatever any process left running, verified gone
+    async def restore(self, cp: Checkpoint) -> None: ...   # export after a pause, else snapshot, else base
+    async def export(self) -> tuple[str, str]: ...   # (directory, digest) before a pause
+    async def close(self) -> None: ...               # what this process created; idempotent
+class RunContext[B: Workbench]: store; lease; clock; budget; bench; last: Checkpoint; resumed: ResumePoint | None
+    # save_run, put, append, publish (all fenced); checkpoint(rows=, **changes): progress within the state
+type Handler[B: Workbench] = Callable[[RunContext[B]], Awaitable[StepResult]]   # must not block the event loop
+
+# orchestrator/watch.py: LeaseWatch, the heartbeat; `run(work, check=)` stops the work on a cancel, a lost
+# lease or what `check` raises, and gives it `grace_s` to clean up
 
 class AttemptNumbers(BaseModel, frozen=True): n: int; n_in_step: int   # one counter update, n_in_step <= n
 
@@ -689,6 +724,7 @@ class InFlightCall(BaseModel, frozen=True): role_call_id; role; step_id; tool_ca
 class BudgetState(BaseModel, frozen=True):
     spent: Spent; active_seconds: float; attempts_by_step: dict[StepId, int]; attempts_total: int
     in_flight_turns: int; in_flight_tokens: int      # the running call's guard charges (crash-safe)
+class EscalationCause(BaseModel, frozen=True): category: FailureCategory; reason: str
 class Checkpoint(BaseModel, frozen=True):            # after every tool call (NFR-4)
     run_id: RunId; seq: int; at: datetime; status: RunStatus; paused_at_state: RunStatus | None
     step_id: StepId | None; attempt_n: int | None      # run-wide Attempt.n (= attempt ref n)
@@ -703,6 +739,8 @@ class Checkpoint(BaseModel, frozen=True):            # after every tool call (NF
     latest_snapshot_ref: str | None
     export_dir: str | None; export_digest: str | None   # both required when paused
     terminal_reason: str | None                      # only in a terminal state; copied to Run
+    input_error: bool                                # only in END_ERROR; copied to Run (exit 2)
+    escalation: EscalationCause | None               # required from ESCALATED on: why, for the report (FR-17)
     integrity_failures: int; critic_revisions: int   # §7.4 "once"; FR-15 at most one revise
     unit_key -> (RunStatus, StepId | None, int | None, int)   # (paused_at_state or status, step, attempt_n, epoch)
     scope -> str                                     # sticky_scope of the unit, never phase/PAUSED_LIMIT
@@ -720,6 +758,9 @@ class ResumePoint(BaseModel, frozen=True):
     restart: InFlightCall | None                     # after a pause only: restart with its summary (FR-21)
     undone: tuple[LLMCall, ...]                      # after a crash only: from the unit's first tree
                                                      # writer on, re-run (the snapshot restore undid them)
+def leaving_unit(cp: Checkpoint, calls: Sequence[LLMCall], tool_calls: Sequence[ToolCall]) -> dict[str, Any]: ...
+    # what a checkpoint that ends cp's unit folds in, so no row stays behind for the next unit's resume
+    # (`RunContext` does this for every state, step and attempt change)
 def resume_point(cp: Checkpoint, calls: Sequence[LLMCall], tool_calls: Sequence[ToolCall], *, at: datetime) -> ResumePoint: ...
     # Reconcile: rows after the checkpoint's marks (a crash between a row and its checkpoint) are
     # folded into routing[cp.scope] and finished top-level ones promoted to completed; the in-flight

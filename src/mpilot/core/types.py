@@ -216,7 +216,7 @@ class ExitCode(IntEnum):
 
     SUCCESS = 0
     FAILED = 1  # escalated, error, rejected or cancelled
-    INPUT_ERROR = 2  # no run state: raised before a run exists
+    INPUT_ERROR = 2  # raised before a run exists, or END_ERROR with `Run.input_error`
     BASELINE_RED = 3
     BUDGET_EXCEEDED = 4
     PAUSED = 5
@@ -238,12 +238,16 @@ _EXIT_CODES: dict[RunStatus, ExitCode] = {
 }
 
 
-def exit_code_for(status: RunStatus) -> ExitCode:
+def exit_code_for(status: RunStatus, *, input_error: bool = False) -> ExitCode:
     """Exit code for a run that stopped in `status` (C6 matrix).
 
     Defined for every terminal state and for PAUSED_LIMIT. Any other state means the run
-    has not stopped, so asking for its exit code is a programming error.
+    has not stopped, so asking for its exit code is a programming error. `input_error` is
+    `Run.input_error`: what the user gave was wrong, but it took a run to find out (a
+    repository that does not exist, an unknown package).
     """
+    if input_error and status is RunStatus.END_ERROR:
+        return ExitCode.INPUT_ERROR
     try:
         return _EXIT_CODES[status]
     except KeyError:

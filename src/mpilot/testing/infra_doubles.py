@@ -93,6 +93,7 @@ from mpilot.models.domain import (
     IntegrityReport,
     Plan,
     Run,
+    RunRequest,
     VerifyResult,
 )
 from mpilot.models.state import BudgetState, Checkpoint
@@ -104,7 +105,6 @@ from mpilot.orchestrator.base import (
     RowT,
     RunEvent,
     RunEventRecord,
-    RunRequest,
     SingleRow,
     event_data,
     event_problem,

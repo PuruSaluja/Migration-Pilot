@@ -115,6 +115,14 @@ DEFAULT_EGRESS_ALLOWLIST: tuple[str, ...] = (
 )
 
 
+class DriverSettings(_Section):
+    """§10.1: the lease of the process that drives a run."""
+
+    #: How long after its last sign of life a crashed driver still keeps others out. The driver
+    #: renews at least every third of it.
+    lease_ttl_s: Annotated[int, Field(ge=3)] = 60
+
+
 class SandboxSettings(_Section):
     """§9.3 limits. `memory_gb` may be lowered locally on small hosts (decisions D7)."""
 
@@ -304,6 +312,7 @@ class Config(_Section):
     budget: BudgetSettings = Field(default_factory=BudgetSettings)
     diff: DiffSettings = Field(default_factory=DiffSettings)
     bench: BenchSettings = Field(default_factory=BenchSettings)
+    driver: DriverSettings = Field(default_factory=DriverSettings)
     sandbox: SandboxSettings = Field(default_factory=SandboxSettings)
     detect: DetectSettings = Field(default_factory=DetectSettings)
     intake: IntakeSettings = Field(default_factory=IntakeSettings)
@@ -489,6 +498,7 @@ DEFAULT_PROMPTS_DIR = Path(__file__).parent / "agents" / "prompts"
 _HASH_EXCLUDED: dict[str, set[str]] = {
     "github": {"token_file"},
     "paths": {"runs_dir", "db_path"},
+    "driver": {"lease_ttl_s"},  # when another process may take over, not what a run does
     # A record of a normalization, not a setting (the normalized effort_policy is hashed).
     "routing": {"effort_policy_normalized_from"},
 }

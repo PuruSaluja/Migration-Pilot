@@ -113,6 +113,11 @@ def test_exit_code_matrix(status: RunStatus, code: int) -> None:
     assert exit_code_for(status) == code
 
 
+def test_an_input_error_found_during_a_run_exits_2() -> None:
+    assert exit_code_for(RunStatus.END_ERROR, input_error=True) == ExitCode.INPUT_ERROR == 2
+    assert exit_code_for(RunStatus.END_CANCELLED, input_error=True) == ExitCode.FAILED
+
+
 def test_matrix_covers_every_terminal_state_plus_paused() -> None:
     terminal = {s for s in RunStatus if s.is_terminal}
     assert set(EXIT_MATRIX) == terminal | {RunStatus.PAUSED_LIMIT}

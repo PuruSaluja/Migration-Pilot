@@ -595,6 +595,7 @@ TABLE_OF: dict[str, str] = {
 #: Classes stored inside a parent's `doc` (the parent is the value).
 NESTED_IN: dict[str, str] = {
     "MigrationSpec": "Run",
+    "RunRequest": "Run",
     "EnvProfile": "Run",
     "Step": "Plan",
     "Diagnosis": "Attempt",

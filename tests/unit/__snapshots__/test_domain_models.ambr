@@ -2509,6 +2509,155 @@
           'title': 'PackageChange',
           'type': 'object',
         }),
+        'RunRequest': dict({
+          'additionalProperties': False,
+          'description': '''
+            One `mpilot run` (§13.1) or `POST /runs` (§13.2), after config and CLI are merged. Kept
+            on the run (`Run.request`), so whatever process resumes it does what was asked.
+          ''',
+          'properties': dict({
+            'approve_plan': dict({
+              'default': False,
+              'title': 'Approve Plan',
+              'type': 'boolean',
+            }),
+            'bot_pr_url': dict({
+              'anyOf': list([
+                dict({
+                  'type': 'string',
+                }),
+                dict({
+                  'type': 'null',
+                }),
+              ]),
+              'default': None,
+              'title': 'Bot Pr Url',
+            }),
+            'budgets': dict({
+              '$ref': '#/$defs/Budgets',
+            }),
+            'from_version': dict({
+              'anyOf': list([
+                dict({
+                  'type': 'string',
+                }),
+                dict({
+                  'type': 'null',
+                }),
+              ]),
+              'default': None,
+              'title': 'From Version',
+            }),
+            'goal': dict({
+              'anyOf': list([
+                dict({
+                  'type': 'string',
+                }),
+                dict({
+                  'type': 'null',
+                }),
+              ]),
+              'default': None,
+              'title': 'Goal',
+            }),
+            'open_pr': dict({
+              'default': True,
+              'title': 'Open Pr',
+              'type': 'boolean',
+            }),
+            'package': dict({
+              'anyOf': list([
+                dict({
+                  'type': 'string',
+                }),
+                dict({
+                  'type': 'null',
+                }),
+              ]),
+              'default': None,
+              'title': 'Package',
+            }),
+            'pr_on_failure': dict({
+              'default': False,
+              'title': 'Pr On Failure',
+              'type': 'boolean',
+            }),
+            'ref': dict({
+              'anyOf': list([
+                dict({
+                  'type': 'string',
+                }),
+                dict({
+                  'type': 'null',
+                }),
+              ]),
+              'default': None,
+              'title': 'Ref',
+            }),
+            'replace': dict({
+              'anyOf': list([
+                dict({
+                  'maxItems': 2,
+                  'minItems': 2,
+                  'prefixItems': list([
+                    dict({
+                      'type': 'string',
+                    }),
+                    dict({
+                      'type': 'string',
+                    }),
+                  ]),
+                  'type': 'array',
+                }),
+                dict({
+                  'type': 'null',
+                }),
+              ]),
+              'default': None,
+              'title': 'Replace',
+            }),
+            'repo': dict({
+              'minLength': 1,
+              'title': 'Repo',
+              'type': 'string',
+            }),
+            'system': dict({
+              'default': 'full',
+              'title': 'System',
+              'type': 'string',
+            }),
+            'test_cmd': dict({
+              'anyOf': list([
+                dict({
+                  'type': 'string',
+                }),
+                dict({
+                  'type': 'null',
+                }),
+              ]),
+              'default': None,
+              'title': 'Test Cmd',
+            }),
+            'to_version': dict({
+              'anyOf': list([
+                dict({
+                  'type': 'string',
+                }),
+                dict({
+                  'type': 'null',
+                }),
+              ]),
+              'default': None,
+              'title': 'To Version',
+            }),
+          }),
+          'required': list([
+            'repo',
+            'budgets',
+          ]),
+          'title': 'RunRequest',
+          'type': 'object',
+        }),
         'RunStatus': dict({
           'description': 'One member per §7.4 state, plus the terminal `END_*` states (C6 adds END_CANCELLED).',
           'enum': list([
@@ -2646,6 +2795,11 @@
           'title': 'Id',
           'type': 'string',
         }),
+        'input_error': dict({
+          'default': False,
+          'title': 'Input Error',
+          'type': 'boolean',
+        }),
         'paused_at_state': dict({
           'anyOf': list([
             dict({
@@ -2661,8 +2815,19 @@
           'title': 'Repo Url',
           'type': 'string',
         }),
+        'request': dict({
+          '$ref': '#/$defs/RunRequest',
+        }),
         'spec': dict({
-          '$ref': '#/$defs/MigrationSpec',
+          'anyOf': list([
+            dict({
+              '$ref': '#/$defs/MigrationSpec',
+            }),
+            dict({
+              'type': 'null',
+            }),
+          ]),
+          'default': None,
         }),
         'spent': dict({
           '$ref': '#/$defs/Spent',
@@ -2688,11 +2853,201 @@
         'created_at',
         'status',
         'repo_url',
-        'spec',
         'budgets',
         'config_hash',
+        'request',
       ]),
       'title': 'Run',
+      'type': 'object',
+    }),
+    'RunRequest': dict({
+      '$defs': dict({
+        'Budgets': dict({
+          'additionalProperties': False,
+          'properties': dict({
+            'max_attempts_run': dict({
+              'exclusiveMinimum': 0,
+              'title': 'Max Attempts Run',
+              'type': 'integer',
+            }),
+            'max_attempts_step': dict({
+              'exclusiveMinimum': 0,
+              'title': 'Max Attempts Step',
+              'type': 'integer',
+            }),
+            'max_tokens': dict({
+              'exclusiveMinimum': 0,
+              'title': 'Max Tokens',
+              'type': 'integer',
+            }),
+            'max_turns': dict({
+              'exclusiveMinimum': 0,
+              'title': 'Max Turns',
+              'type': 'integer',
+            }),
+            'minutes_cap': dict({
+              'exclusiveMinimum': 0,
+              'title': 'Minutes Cap',
+              'type': 'integer',
+            }),
+          }),
+          'required': list([
+            'max_turns',
+            'max_tokens',
+            'minutes_cap',
+            'max_attempts_run',
+            'max_attempts_step',
+          ]),
+          'title': 'Budgets',
+          'type': 'object',
+        }),
+      }),
+      'additionalProperties': False,
+      'description': '''
+        One `mpilot run` (§13.1) or `POST /runs` (§13.2), after config and CLI are merged. Kept
+        on the run (`Run.request`), so whatever process resumes it does what was asked.
+      ''',
+      'properties': dict({
+        'approve_plan': dict({
+          'default': False,
+          'title': 'Approve Plan',
+          'type': 'boolean',
+        }),
+        'bot_pr_url': dict({
+          'anyOf': list([
+            dict({
+              'type': 'string',
+            }),
+            dict({
+              'type': 'null',
+            }),
+          ]),
+          'default': None,
+          'title': 'Bot Pr Url',
+        }),
+        'budgets': dict({
+          '$ref': '#/$defs/Budgets',
+        }),
+        'from_version': dict({
+          'anyOf': list([
+            dict({
+              'type': 'string',
+            }),
+            dict({
+              'type': 'null',
+            }),
+          ]),
+          'default': None,
+          'title': 'From Version',
+        }),
+        'goal': dict({
+          'anyOf': list([
+            dict({
+              'type': 'string',
+            }),
+            dict({
+              'type': 'null',
+            }),
+          ]),
+          'default': None,
+          'title': 'Goal',
+        }),
+        'open_pr': dict({
+          'default': True,
+          'title': 'Open Pr',
+          'type': 'boolean',
+        }),
+        'package': dict({
+          'anyOf': list([
+            dict({
+              'type': 'string',
+            }),
+            dict({
+              'type': 'null',
+            }),
+          ]),
+          'default': None,
+          'title': 'Package',
+        }),
+        'pr_on_failure': dict({
+          'default': False,
+          'title': 'Pr On Failure',
+          'type': 'boolean',
+        }),
+        'ref': dict({
+          'anyOf': list([
+            dict({
+              'type': 'string',
+            }),
+            dict({
+              'type': 'null',
+            }),
+          ]),
+          'default': None,
+          'title': 'Ref',
+        }),
+        'replace': dict({
+          'anyOf': list([
+            dict({
+              'maxItems': 2,
+              'minItems': 2,
+              'prefixItems': list([
+                dict({
+                  'type': 'string',
+                }),
+                dict({
+                  'type': 'string',
+                }),
+              ]),
+              'type': 'array',
+            }),
+            dict({
+              'type': 'null',
+            }),
+          ]),
+          'default': None,
+          'title': 'Replace',
+        }),
+        'repo': dict({
+          'minLength': 1,
+          'title': 'Repo',
+          'type': 'string',
+        }),
+        'system': dict({
+          'default': 'full',
+          'title': 'System',
+          'type': 'string',
+        }),
+        'test_cmd': dict({
+          'anyOf': list([
+            dict({
+              'type': 'string',
+            }),
+            dict({
+              'type': 'null',
+            }),
+          ]),
+          'default': None,
+          'title': 'Test Cmd',
+        }),
+        'to_version': dict({
+          'anyOf': list([
+            dict({
+              'type': 'string',
+            }),
+            dict({
+              'type': 'null',
+            }),
+          ]),
+          'default': None,
+          'title': 'To Version',
+        }),
+      }),
+      'required': list([
+        'repo',
+        'budgets',
+      ]),
+      'title': 'RunRequest',
       'type': 'object',
     }),
     'Spent': dict({

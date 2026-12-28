@@ -176,6 +176,27 @@ def _integrity(**over: Any) -> d.IntegrityReport:
     return d.IntegrityReport(**(fields | over))
 
 
+def _request(**over: Any) -> d.RunRequest:
+    fields: dict[str, Any] = {
+        "repo": "https://github.com/PuruSaluja/x",
+        "goal": "upgrade react to 18",
+        "replace": ("moment", "dayjs"),
+        "ref": "main",
+        "budgets": _budgets(),
+    }
+    return d.RunRequest(**(fields | over))
+
+
+def _budgets() -> d.Budgets:
+    return d.Budgets(
+        max_turns=300,
+        max_tokens=8_000_000,
+        minutes_cap=120,
+        max_attempts_run=40,
+        max_attempts_step=6,
+    )
+
+
 def _run(**over: Any) -> d.Run:
     fields: dict[str, Any] = {
         "id": RUN,
@@ -186,17 +207,12 @@ def _run(**over: Any) -> d.Run:
         "branch": "mpilot/react-1",
         "spec": _spec(),
         "env": _env(),
-        "budgets": d.Budgets(
-            max_turns=300,
-            max_tokens=8_000_000,
-            minutes_cap=120,
-            max_attempts_run=40,
-            max_attempts_step=6,
-        ),
+        "budgets": _budgets(),
         "spent": d.Spent(turns=3, input_tokens=10, api_equiv_usd=0.5, sandbox_seconds=12.5),
         "terminal_reason": None,
         "paused_at_state": RunStatus.REPAIR_LOOP,
         "config_hash": "cfg",
+        "request": _request(),
     }
     return d.Run(**(fields | over))
 
@@ -208,6 +224,7 @@ SAMPLES: dict[type[d.DomainModel], Callable[[], d.DomainModel]] = {
     d.Budgets: lambda: _run().budgets,
     d.Spent: lambda: _run().spent,
     d.Run: _run,
+    d.RunRequest: _request,
     d.FailedTest: lambda: _tests().failures[0],
     d.TestResult: _tests,
     d.VerifyStageResult: lambda: _verify().stages[1],
@@ -376,6 +393,25 @@ SECTION_12_FIELDS: dict[str, set[str]] = {
         "terminal_reason",
         "paused_at_state",
         "config_hash",
+        "approval_required",
+        "request",
+        "input_error",
+    },
+    "RunRequest": {
+        "repo",
+        "goal",
+        "package",
+        "from_version",
+        "to_version",
+        "replace",
+        "ref",
+        "test_cmd",
+        "bot_pr_url",
+        "approve_plan",
+        "open_pr",
+        "pr_on_failure",
+        "system",
+        "budgets",
     },
     "EnvProfile": {
         "language",
@@ -522,6 +558,26 @@ def test_table_lists_exactly_the_classes_in_spec_section_12() -> None:
 def test_every_section_12_field_is_present(name: str, fields: set[str]) -> None:
     model = getattr(d, name)
     assert fields <= set(model.model_fields), fields - set(model.model_fields)
+
+
+def test_a_run_agrees_with_its_request() -> None:
+    with pytest.raises(ValidationError, match="what the request asked"):
+        _run(approval_required=True)
+    with pytest.raises(ValidationError, match="what the request asked"):
+        _run(request=_request(approve_plan=True))
+    assert _run(approval_required=True, request=_request(approve_plan=True)).approval_required
+
+
+def test_input_error_goes_with_end_error() -> None:
+    assert _run(status=RunStatus.END_ERROR, paused_at_state=None, input_error=True).input_error
+    with pytest.raises(ValidationError, match="only in END_ERROR"):
+        _run(status=RunStatus.END_ESCALATED, paused_at_state=None, input_error=True)
+
+
+def test_a_replacement_alone_is_a_request() -> None:
+    assert _request(goal=None).replace == ("moment", "dayjs")
+    with pytest.raises(ValidationError, match="needs a goal"):
+        _request(goal=None, replace=None)
 
 
 def test_nested_section_12_value_types() -> None:

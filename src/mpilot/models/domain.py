@@ -20,7 +20,15 @@ import re
 from enum import StrEnum
 from typing import Annotated, Any, ClassVar, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PlainSerializer, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    field_validator,
+    model_validator,
+)
 
 from mpilot.core.types import (
     AttemptId,
@@ -178,6 +186,53 @@ class Spent(DomainModel):
     sandbox_seconds: NonNegFloat = 0.0
 
 
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+#: Starts with a letter or digit (never `-`), no control characters, spaces or
+#: `~ ^ : ? * [ \`, no trailing `/` or `.`.
+_SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}(?<![./])$")
+
+
+class RunRequest(DomainModel):
+    """One `mpilot run` (§13.1) or `POST /runs` (§13.2), after config and CLI are merged. Kept
+    on the run (`Run.request`), so whatever process resumes it does what was asked."""
+
+    model_config = ConfigDict(frozen=True)
+
+    repo: str = Field(min_length=1)  # a GitHub URL or a local path (FR-2)
+    goal: str | None = None  # free text (FR-1, C3)
+    package: str | None = None
+    from_version: str | None = None
+    to_version: str | None = None
+    replace: tuple[str, str] | None = None  # --replace X=Y
+    ref: str | None = None  # branch, tag or full SHA to clone at (FR-2); None = default branch
+    test_cmd: str | None = None  # --test-cmd override (FR-3: always wins)
+    bot_pr_url: str | None = None  # FR-19: fix a red Renovate/Dependabot PR
+    approve_plan: bool = False  # CP-1
+    open_pr: bool = True  # False = --no-pr
+    pr_on_failure: bool = False  # FR-17
+    system: str = "full"  # full, b0, b1, b2, b3 or an ablation name (§14.6)
+    budgets: Budgets
+
+    @field_validator("ref")
+    @classmethod
+    def _ref(cls, v: str | None) -> str | None:
+        """It reaches host git at intake, so it must never read as an option: a full hex SHA,
+        or a name `git check-ref-format` accepts. Intake checks it again (`vcs/intake.py`)."""
+        if v is None or _FULL_SHA.fullmatch(v):
+            return v
+        if not _SAFE_REF.fullmatch(v) or ".." in v or "//" in v or "@{" in v or v.endswith(".lock"):
+            raise ValueError(f"not a safe git ref: {v!r}")
+        return v
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if not (self.goal or self.package or self.replace or self.bot_pr_url):
+            raise ValueError("a run needs a goal, a --package, a --replace or a bot PR URL")
+        if self.pr_on_failure and not self.open_pr:
+            raise ValueError("--pr-on-failure contradicts --no-pr")
+        return self
+
+
 class Run(DomainModel):
     id: RunId
     created_at: AwareDatetime
@@ -185,7 +240,8 @@ class Run(DomainModel):
     repo_url: str
     base_sha: str | None = None  # known once the repo is cloned
     branch: str | None = None
-    spec: MigrationSpec
+    #: Known once the ecosystem is (ENV_DETECTED): a package name means nothing without it.
+    spec: MigrationSpec | None = None
     env: EnvProfile | None = None
     budgets: Budgets
     spent: Spent = Field(default_factory=Spent)
@@ -195,6 +251,11 @@ class Run(DomainModel):
     #: `--approve-plan` (CP-1). Fixed when the run is created: the store refuses to change it,
     #: and refuses every state that carries out the plan until an approval is recorded.
     approval_required: bool = False
+    #: What was asked for. Fixed when the run is created.
+    request: RunRequest
+    #: END_ERROR because of what the user gave (a repository that does not exist, an unknown
+    #: package): the CLI exits 2, not 1 (§13.1). From the checkpoint, like `status`.
+    input_error: bool = False
 
     @model_validator(mode="after")
     def _check(self) -> Self:
@@ -206,6 +267,10 @@ class Run(DomainModel):
             self.paused_at_state is RunStatus.PAUSED_LIMIT or self.paused_at_state.is_terminal
         ):
             raise ValueError("paused_at_state must be a state the run can resume into")
+        if self.approval_required != self.request.approve_plan:
+            raise ValueError("approval_required must be what the request asked (--approve-plan)")
+        if self.input_error and self.status is not RunStatus.END_ERROR:
+            raise ValueError("input_error is set only in END_ERROR")
         return self
 
 

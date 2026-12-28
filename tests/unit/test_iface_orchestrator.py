@@ -468,6 +468,7 @@ def _run() -> Run:
         spec=spec,
         budgets=BUDGETS,
         config_hash="h",
+        request=ob.RunRequest(repo="u", goal="g", budgets=BUDGETS),
     )
 
 
