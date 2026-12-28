@@ -247,3 +247,73 @@ def test_duplicate_token_entries_are_all_wiped() -> None:
     assert result.stdout.count(f"{GITHUB_TOKEN_ENV}=".encode()) == 2
     assert TOKEN.encode() not in result.stdout
     assert b"ghp_FIRSTDUPLICATE" not in result.stdout
+
+
+# ---------------------------------------------------------------- P3-03: early stop, streaming
+
+
+def test_should_stop_kills_the_child_and_says_so() -> None:
+    asked: list[float] = []
+
+    def stop() -> bool:
+        asked.append(time.monotonic())
+        return len(asked) >= 3
+
+    began = time.monotonic()
+    result = spawn.run([SH, "-c", "echo early; sleep 30"], env={}, should_stop=stop)
+    assert (result.stopped, result.timed_out, result.stdout) == (True, False, b"early\n")
+    assert time.monotonic() - began < 5
+
+
+def test_should_stop_changes_nothing_for_a_child_that_ends() -> None:
+    script = "echo a; sleep 0.5; head -c 300000 /dev/zero"
+    result = spawn.run([SH, "-c", script], env={}, should_stop=lambda: False)
+    assert (result.returncode, len(result.stdout), result.stopped) == (0, 300_002, False)
+
+
+def test_should_stop_and_input_are_refused_together() -> None:
+    with pytest.raises(ValueError, match="cannot be combined"):
+        spawn.run([SH, "-c", "cat"], env={}, input_bytes=b"x", should_stop=lambda: False)
+
+
+def test_the_timeout_still_holds_while_should_stop_is_asked() -> None:
+    began = time.monotonic()
+    result = spawn.run([SH, "-c", "sleep 30"], env={}, timeout_s=0.5, should_stop=lambda: False)
+    assert (result.timed_out, result.stopped) == (True, False)
+    assert 0.4 < time.monotonic() - began < 5
+
+
+def test_stream_yields_all_of_stdout() -> None:
+    with spawn.stream([SH, "-c", "head -c 3000000 /dev/zero"], env={}, timeout_s=30) as out:
+        assert sum(len(c) for c in iter(lambda: out.read(65536), b"")) == 3_000_000
+
+
+def test_stream_raises_if_the_child_failed_or_was_cut_short() -> None:
+    with (
+        pytest.raises(spawn.SpawnError, match="exited with 3"),
+        spawn.stream([SH, "-c", "echo x; exit 3"], env={}, timeout_s=30) as out,
+    ):
+        assert out.read() == b"x\n"
+    began = time.monotonic()
+    with (
+        pytest.raises(spawn.SpawnError, match="timed out"),
+        spawn.stream([SH, "-c", "echo x; sleep 30"], env={}, timeout_s=0.5) as out,
+    ):
+        assert out.read() == b"x\n"
+    assert time.monotonic() - began < 5
+
+
+def test_stream_kills_the_child_when_the_caller_raises() -> None:
+    pids: list[int] = []
+
+    def leave_early() -> None:
+        with spawn.stream([SH, "-c", "echo $$; exec sleep 30"], env={}, timeout_s=60) as out:
+            pids.append(int(out.readline()))
+            raise KeyError
+
+    began = time.monotonic()
+    with pytest.raises(KeyError):
+        leave_early()
+    assert time.monotonic() - began < 1.5
+    with pytest.raises(ProcessLookupError):
+        os.kill(pids[0], 0)

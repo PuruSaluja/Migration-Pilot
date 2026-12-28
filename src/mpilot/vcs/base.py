@@ -82,6 +82,8 @@ class RepoRef(_Frozen):
 class RepoInfo(_Frozen):
     """From an unauthenticated `GET /repos/{o}/{r}` before cloning (D8), or the token later."""
 
+    #: The repository's current `owner/name`: a renamed one answers under its new name.
+    full_name: str | None = None
     default_branch: str = Field(min_length=1)
     size_kb: NonNegInt  # FR-2: over 500 MB is refused
     license_spdx: str | None = None

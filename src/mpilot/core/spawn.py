@@ -31,8 +31,9 @@ import logging
 import os
 import signal
 import subprocess
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
@@ -55,6 +56,7 @@ class SpawnResult:
     stderr: bytes
     duration_s: float
     timed_out: bool
+    stopped: bool = False  # killed because `should_stop` said so
 
 
 def inherit(*names: str) -> dict[str, str]:
@@ -135,6 +137,8 @@ def start(
 #: After a timeout kill, how long to wait for the pipes to close before giving up on them
 #: (a process that left the group with `setsid` can hold them open).
 KILL_GRACE_S = 2.0
+#: How often `run` asks `should_stop`.
+STOP_POLL_S = 0.2
 
 
 def _kill_group(proc: subprocess.Popen[bytes]) -> None:
@@ -154,14 +158,20 @@ def run(
     cwd: Path | None = None,
     input_bytes: bytes | None = None,
     timeout_s: float | None = None,
+    should_stop: Callable[[], bool] | None = None,
     pass_github_token: bool = False,
 ) -> SpawnResult:
     """Run a child to completion and capture its output.
 
     On timeout the child's whole process group is killed and the result has
     `timed_out=True`. The call then returns within `KILL_GRACE_S`, with whatever output was
-    read, even if an escaped grandchild still holds the pipes.
+    read, even if an escaped grandchild still holds the pipes. `should_stop` is asked every
+    `STOP_POLL_S` while the child runs; True kills it the same way, with `stopped=True`. It
+    cannot be combined with `input_bytes`: `Popen.communicate` drops unsent input when it is
+    called again after a timeout, and the child would wait for it forever.
     """
+    if should_stop is not None and input_bytes is not None:
+        raise ValueError("should_stop and input_bytes cannot be combined")
     began = time.monotonic()
     proc = start(
         argv,
@@ -170,11 +180,12 @@ def run(
         stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
         pass_github_token=pass_github_token,
     )
-    timed_out = False
+    timed_out = stopped = False
     try:
-        out, err = proc.communicate(input=input_bytes, timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+        out, err = _communicate(proc, input_bytes, timeout_s, should_stop)
+    except (subprocess.TimeoutExpired, _StoppedError) as reason:
+        timed_out = isinstance(reason, subprocess.TimeoutExpired)
+        stopped = not timed_out
         _kill_group(proc)
         try:
             out, err = proc.communicate(timeout=KILL_GRACE_S)
@@ -197,4 +208,75 @@ def run(
         stderr=err,
         duration_s=time.monotonic() - began,
         timed_out=timed_out,
+        stopped=stopped,
     )
+
+
+class _StoppedError(Exception):
+    """`should_stop` returned True."""
+
+
+def _communicate(
+    proc: subprocess.Popen[bytes],
+    input_bytes: bytes | None,
+    timeout_s: float | None,
+    should_stop: Callable[[], bool] | None,
+) -> tuple[bytes, bytes]:
+    if should_stop is None:
+        return proc.communicate(input=input_bytes, timeout=timeout_s)
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
+    while True:
+        if should_stop():
+            raise _StoppedError
+        left = STOP_POLL_S if deadline is None else deadline - time.monotonic()
+        try:
+            # Calling it again after a timeout loses no output.
+            return proc.communicate(timeout=max(0.0, min(STOP_POLL_S, left)))
+        except subprocess.TimeoutExpired:
+            if left <= STOP_POLL_S and deadline is not None:
+                raise
+
+
+@contextlib.contextmanager
+def stream(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    timeout_s: float,
+    cwd: Path | None = None,
+    stdin: int | IO[bytes] = subprocess.DEVNULL,
+) -> Iterator[IO[bytes]]:
+    """Run a child whose output is too large to hold: yields its stdout. The caller reads it to
+    the end; the child is killed at `timeout_s` or if the block raises. Raises `SpawnError` if
+    it timed out or failed, so output that was cut short is never taken for the whole. stderr
+    is dropped."""
+    proc = start(argv, env=env, cwd=cwd, stdin=stdin, stderr=subprocess.DEVNULL)
+    assert proc.stdout is not None  # noqa: S101  (stdout=PIPE, for the type checker)
+    expired = threading.Event()
+
+    def expire() -> None:
+        expired.set()
+        _kill_group(proc)
+
+    timer = threading.Timer(timeout_s, expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield proc.stdout
+    except BaseException:
+        _kill_group(proc)
+        raise
+    finally:
+        # The timer must be over before the child is reaped: its group id is then free again.
+        timer.cancel()
+        timer.join()
+        proc.stdout.close()
+        try:
+            proc.wait(timeout=KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            proc.wait()
+    if expired.is_set():
+        raise SpawnError(f"{argv[0]!r} timed out after {timeout_s:g} s")
+    if proc.returncode != 0:
+        raise SpawnError(f"{argv[0]!r} exited with {proc.returncode}")

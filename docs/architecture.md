@@ -42,7 +42,7 @@ src/mpilot/
                doubles: in-memory sandbox, workspace, mirror, store, bus, budget), all mypy-checked
   sandbox/     base.py (interfaces), driver.py (Docker), workspace.py (host-side safe FS, A1),
                network.py, proxy/, e2b.py
-  vcs/         base.py (CredentialProvider, VcsAdapter, Mirror), github.py, mirror.py
+  vcs/         base.py (CredentialProvider, VcsAdapter, Mirror), git.py, intake.py, github.py, mirror.py
   verify/      base.py (Verifier)        knowledge/  base.py (drafts)
   detect/  codemods/registry.yaml  telemetry/  api/  web/
 ```
@@ -514,6 +514,7 @@ BRANCH_PREFIX = "mpilot/"; WIP_BRANCH_PREFIX = "mpilot/wip-"; NEEDS_HUMAN_LABEL 
 def is_mpilot_branch(name: str) -> bool: ...         # H1 local part: mpilot/<slug>, no nesting, no ..
 class RepoRef(BaseModel, frozen=True): owner: str; name: str; slug -> str
 class RepoInfo(BaseModel, frozen=True): default_branch: str; size_kb: int; license_spdx: str | None; private: bool
+    full_name: str | None                            # the current name, if the repo was renamed
 class BranchStatus(BaseModel, frozen=True):          # A9; pushable -> not default/protected/ruleset
     exists: bool; is_default: bool; protected: bool; ruleset_protected: bool
 class PrInfo(BaseModel, frozen=True): number; url; head_branch; base_branch; draft; created_at
@@ -858,6 +859,8 @@ Coverage (P2-18, `verify/coverage.py`, D4): `measure_coverage(sb, ws, detection,
 Registry client (P3-01, `knowledge/registry.py`, `knowledge/fetch.py`): `Fetcher(allowed_hosts, *, max_bytes=100 MiB, timeout_s=120)` is the §9.3 host-side fetch (`get`, `get_json`; `NotFoundError`, else `FetchError`). `HttpRegistryClient(fetcher=None)` implements `RegistryClient` for npm and PyPI. A name that cannot be a package is refused without a request; a missing package or one with nothing installable is `UnknownPackageError` (an `InputError`, exit 2); an answer of the wrong shape or for another package is `RegistryError`. `versions` are sorted by SemVer 2.0 / PEP 440; `latest_stable` is npm's `latest` tag or else the highest stable version, passing over prereleases, and over deprecated or yanked versions while another stable one exists. `yanked` (PyPI: every file yanked), `deprecated` (npm), `published_at` (PyPI: the first upload), `license_spdx` and `peer_deps` are of the registry's own data; the last two of `latest_stable`. A license is reported only as a clear SPDX identifier, else None (§11.4: unknown).
 
 Goal parsing (P3-02, `knowledge/goal.py`, C3): `parse_goal(goal, flags=GoalFlags()) -> ParsedGoal` is a small deterministic grammar (`upgrade|update|bump|migrate <pkgs> [from v] [to v|latest]`; `replace X with Y [v]`, `migrate|switch|move from X to Y`, `migrate X to Y`; `remove deprecated <pkg> APIs`, `remove deprecated APIs of <pkg>`, `fix <pkg> deprecations`, each optionally `for v`; `→`, `->`, `=>` mean "to"). Flags win over the goal's versions (recorded), a different package in the two is refused, and `--package`/`--replace` carry a goal the grammar cannot read. `build_spec(goal, flags, *, ecosystem, registry) -> MigrationSpec` requires every package to exist (`UnknownPackageError`), a target to match a stable unyanked release (or to be an exact version) and not to be a downgrade, resolves a missing target to the latest stable with an assumption, and keeps a given target as asked (`18` stays `18`, checked by gate (g)). The ecosystem is the repository's. All failures are `InputError` (exit 2).
+
+Intake (P3-03, `vcs/intake.py`, `vcs/git.py`, `vcs/mirror.py`, `vcs/github.py`; FR-2, SPEC §9.5): `await intake(repo, run_dir, *, ref=None, settings=IntakeSettings(), fetcher=None) -> IntakeResult` (`mirror`, `repo`, `default_branch`, `base_sha`, `warnings`) makes `run_dir/mirror` from a GitHub URL (size asked first, `fetch_repo_info`; https without credentials) or a local folder (refs copied into a staging repository, objects borrowed; git never opens the folder). The base commit is at `refs/mpilot/base`; `ref` is a branch, tag or full commit id. It is built in a private folder and renamed at the end, so a failed or cancelled intake leaves nothing. `InputError` for a repository or ref that is missing or refused (`RepoTooLargeError`, `UnreadableTreeError`), else `IntakeError` / `GitHubError`. `git(...)` and `git_stream(...)` are the only ways to start git: no user, system or repository configuration, one named transport or none, an explicit `--git-dir`, a timeout, git >= 2.39. `HostMirror` has the read side of `Mirror` (`open` for resume, `resolve`, `tree_reader`, `read_tree`); P3-06 adds the rest. `GitTreeReader` also has `submodules` (not in `snapshot()`) and `total_bytes`. `spawn.run` takes `should_stop`, and `spawn.stream` reads output too large to hold.
 
 Still to come as plain functions: `trim_log` and `failure_signature` (P3-12, FR-12, §10.3).
 Test doubles: `StaticVerifier`, `StaticDetector`, `StaticRegistry`, `ListChangelog`, `FixedMapper`, `StaticUsageIndexer`, `ListCodemods`.

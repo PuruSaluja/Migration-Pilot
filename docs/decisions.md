@@ -40,6 +40,7 @@ Proposal:
 
 Attempt and phase snapshots are host-owned mirror refs (SPEC §9.5, §10.1), not sandbox git branches.
 Intake clone hardening: no hooks, no submodules, no LFS smudge, `protocol.file.allow=never`.
+(P3-03: `GIT_ALLOW_PROTOCOL` is set on every call instead, to nothing, `https` or `file`. `file` is used only to read the staging repository the host itself made from a local folder, SPEC §9.5 Intake.)
 
 **A3 [CALL][SPEC] Move tool-output secret redaction from Phase 6 to Phase 4.**
 §9.3 says all tool output is redacted before any model sees it, but redaction is only built in Phase 6, after the first real model calls in Phase 4.
@@ -231,7 +232,7 @@ Docker's per-container disk quota doesn't work on WSL's ext4. Proposal:
 The §9.3 limit is 8 GB, but WSL sees 7 GiB. Raise WSL to ≥ 12 GB in `%UserProfile%\.wslconfig` if the PC has ≥ 16 GB of RAM, or else set `sandbox.memory_gb = 5` in the local `mpilot.toml`. That's a local override, not a spec change.
 
 **D8 Repo size check (FR-2).**
-For GitHub URLs, an unauthenticated `GET /repos/{o}/{r}` gives the size before cloning, using a minimal `repo_info` in P3-03. For local paths, the directory is measured. Both are re-checked after cloning.
+For GitHub URLs, an unauthenticated `GET /repos/{o}/{r}` gives the size before cloning, using a minimal `repo_info` in P3-03. For local paths, `.git/objects` is measured (P3-03: not the whole directory, whose untracked files such as `node_modules` are not cloned). Both are re-checked after cloning.
 
 **D9 [SPEC] Gate inputs.**
 - §12 `TestResult` stores counts only, so check (a) has nothing to compare. Add `passed_ids` and `failed_ids` to `TestResult`.
