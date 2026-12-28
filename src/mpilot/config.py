@@ -73,7 +73,7 @@ class BudgetSettings(_Section):
 
     max_turns: PositiveInt = 300
     max_tokens: PositiveInt = 8_000_000
-    max_minutes: PositiveInt = 120  # wall clock per run, excluding PAUSED_LIMIT time
+    max_minutes: PositiveInt = 120  # wall clock per run, without pauses and approval waits
     suite_timeout_minutes: PositiveInt = 20  # per full-suite execution
     max_attempts_step: PositiveInt = 6
     max_attempts_run: PositiveInt = 40

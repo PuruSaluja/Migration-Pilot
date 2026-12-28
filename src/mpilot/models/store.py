@@ -21,7 +21,8 @@ Coordination (P1-12c, `models/coordination.py`): every write of a run's state ca
 driver `Lease` and is checked against the run's current lease inside the same transaction,
 so the check and the write cannot be separated. `checkpoint` also updates the `runs` row
 (status, paused state, spent, terminal reason) in that transaction: the checkpoint is
-authoritative, and `save_run` may not change those fields.
+authoritative, and `save_run` may not change those fields. A checkpoint that changes the state
+also adds its `state_changed` event there, so the event log and the state cannot disagree.
 
 Nothing else here is SQLite-specific, so a Postgres engine can be given to `SqliteRunStore`'s
 constructor unchanged.
@@ -36,7 +37,7 @@ from pathlib import Path
 from typing import Any, Self, cast
 
 from pydantic import BaseModel
-from sqlalchemy import URL, Engine, create_engine, event, select
+from sqlalchemy import URL, Engine, create_engine, event, func, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -46,14 +47,15 @@ from mpilot.core.errors import CancelRequestedError, RunEndedError, StoreError
 from mpilot.core.types import RunId, RunStatus
 from mpilot.models.artifacts import EscalationReport, FinalVerification, MigrationNote
 from mpilot.models.coordination import (
-    CHECKPOINT_OWNED,
     Lease,
     PlanDecision,
     Renewal,
     RunControl,
     check_fence,
+    plan_decision_problem,
     plan_problem,
     renew,
+    run_change_problem,
     run_following,
     take_lease,
     transition_problems,
@@ -92,10 +94,20 @@ from mpilot.models.tables import (
     DbRoutingDecision,
     DbRun,
     DbRunControl,
+    DbRunEvent,
     DbTestResult,
     DbToolCall,
 )
-from mpilot.orchestrator.base import AppendRow, RowT, SingleRow
+from mpilot.orchestrator.base import (
+    AppendRow,
+    EventKind,
+    RowT,
+    RunEventRecord,
+    SingleRow,
+    event_data,
+    event_problem,
+    state_changed,
+)
 
 _WRITE = "mpilot_write"
 
@@ -411,7 +423,35 @@ class SqliteRunStore:
             plan_decision=None if row.plan_decision is None else PlanDecision(row.plan_decision),
             plan_reason=row.plan_reason,
             plan_decided_at=row.plan_decided_at,
+            plan_digest=row.plan_digest,
         )
+
+    @staticmethod
+    def _plan_of(session: Session, run_id: RunId) -> Plan | None:
+        row = session.get(DbPlan, run_id)
+        return None if row is None else Plan.model_validate(row.doc)
+
+    def _add_event(
+        self, session: Session, run_id: RunId, kind: EventKind, data: dict[str, Any]
+    ) -> RunEventRecord:
+        last = session.scalar(select(func.max(DbRunEvent.seq)).where(DbRunEvent.run_id == run_id))
+        record = RunEventRecord(
+            run_id=run_id,
+            seq=(last or 0) + 1,
+            at=self._clock.now(),
+            kind=kind,
+            data=event_data(data),
+        )
+        session.add(
+            DbRunEvent(
+                run_id=run_id,
+                seq=record.seq,
+                at=record.at,
+                kind=kind.value,
+                data=record.data,
+            )
+        )
+        return record
 
     @staticmethod
     def _run_row(session: Session, run_id: RunId) -> DbRun:
@@ -430,7 +470,8 @@ class SqliteRunStore:
         with self._write() as session:
             row = self._run_row(session, run.id)  # KeyError for an unknown run, before fencing
             self._fence(session, lease, run.id)
-            problem = _checkpoint_owned_change(Run.model_validate(row.doc), run)
+            control = self._control_of(session, run.id)
+            problem = run_change_problem(Run.model_validate(row.doc), run, control)
             if problem:
                 raise StoreError(problem)
             for column, value in _run_columns(run).items():
@@ -506,8 +547,9 @@ class SqliteRunStore:
         with self._write() as session:
             run = Run.model_validate(self._run_row(session, run_id).doc)
             control = self._control_of(session, run_id)
-            problem = _plan_decision_problem(run, control)
-            if problem:
+            plan = self._plan_of(session, run_id)
+            problem = plan_decision_problem(run, control, plan)
+            if problem or plan is None:
                 raise StoreError(problem)
             updated = RunControl.model_validate(
                 {
@@ -515,6 +557,7 @@ class SqliteRunStore:
                     "plan_decision": PlanDecision.APPROVE if approve else PlanDecision.REJECT,
                     "plan_reason": reason,
                     "plan_decided_at": self._clock.now(),
+                    "plan_digest": plan.digest,
                 }
             )
             session.merge(_control_row(updated))
@@ -533,7 +576,13 @@ class SqliteRunStore:
             if isinstance(row, Baseline) and session.get(DbBaseline, row.run_id) is not None:
                 raise StoreError(f"run {row.run_id} already has its baseline")
             if isinstance(row, Plan):
-                problem = plan_problem(row.approved, self._control_of(session, row.run_id))
+                run = Run.model_validate(self._run_row(session, row.run_id).doc)
+                problem = plan_problem(
+                    row,
+                    self._plan_of(session, row.run_id),
+                    run.paused_at_state or run.status,
+                    self._control_of(session, row.run_id),
+                )
                 if problem:
                     raise StoreError(problem)
             session.merge(_single_row(row))
@@ -594,7 +643,14 @@ class SqliteRunStore:
             was = (
                 previous.unit_key[0] if previous is not None else run.paused_at_state or run.status
             )
-            problems += transition_problems(cp.unit_key[0], was, control)
+            plan = self._plan_of(session, cp.run_id)
+            problems += transition_problems(
+                cp.unit_key[0],
+                was,
+                control,
+                approval_required=run.approval_required,
+                plan_digest=None if plan is None else plan.digest,
+            )
             problems += [
                 f"row for {r.run_id} in a checkpoint of {cp.run_id}"
                 for r in rows
@@ -619,6 +675,10 @@ class SqliteRunStore:
             )
             for column, value in _run_columns(run_following(run, cp)).items():
                 setattr(run_row, column, value)
+            if cp.status is not run.status:
+                self._add_event(
+                    session, cp.run_id, EventKind.STATE_CHANGED, state_changed(run.status, cp)
+                )
             if cp.status.is_terminal:  # nothing is left to drive: free the run in the same step
                 session.merge(_lease_row(held.model_copy(update={"released_at": now})))
 
@@ -626,6 +686,36 @@ class SqliteRunStore:
         with self._read() as session:
             doc = session.scalar(_latest_checkpoint_doc(run_id))
             return None if doc is None else Checkpoint.model_validate(doc)
+
+    # -- events
+
+    def append_event(
+        self, run_id: RunId, kind: EventKind, data: dict[str, Any], *, lease: Lease
+    ) -> RunEventRecord:
+        problem = event_problem(kind)
+        if problem:
+            raise StoreError(problem)
+        with self._write() as session:
+            self._fence(session, lease, run_id)
+            return self._add_event(session, run_id, kind, data)
+
+    def events(
+        self, run_id: RunId, *, after_seq: int = 0, limit: int = 500
+    ) -> Sequence[RunEventRecord]:
+        with self._read() as session:
+            self._run_row(session, run_id)
+            stmt = (
+                select(DbRunEvent)
+                .where(DbRunEvent.run_id == run_id, DbRunEvent.seq > after_seq)
+                .order_by(DbRunEvent.seq)
+                .limit(limit)
+            )
+            return [
+                RunEventRecord(
+                    run_id=run_id, seq=r.seq, at=r.at, kind=EventKind(r.kind), data=r.data
+                )
+                for r in session.scalars(stmt)
+            ]
 
     # -- benchmark
 
@@ -654,22 +744,6 @@ class SqliteRunStore:
             ]
 
 
-def _checkpoint_owned_change(stored: Run, new: Run) -> str | None:
-    changed = [f for f in CHECKPOINT_OWNED if getattr(stored, f) != getattr(new, f)]
-    if not changed:
-        return None
-    return f"{', '.join(changed)} change only through a checkpoint (it is authoritative)"
-
-
-def _plan_decision_problem(run: Run, control: RunControl) -> str | None:
-    """A plan decision is recorded once, and only while the run waits for it (CP-1)."""
-    if (run.paused_at_state or run.status) is not RunStatus.AWAITING_APPROVAL:
-        return f"run {run.id} is not awaiting plan approval ({run.status})"
-    if control.plan_decision is not None:
-        return f"run {run.id}'s plan was already decided: {control.plan_decision}"
-    return None
-
-
 def _lease_row(lease: Lease) -> DbLease:
     return DbLease(
         run_id=lease.run_id,
@@ -689,6 +763,7 @@ def _control_row(control: RunControl) -> DbRunControl:
         plan_decision=_value(control.plan_decision),
         plan_reason=control.plan_reason,
         plan_decided_at=control.plan_decided_at,
+        plan_digest=control.plan_digest,
     )
 
 

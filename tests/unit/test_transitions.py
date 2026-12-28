@@ -209,12 +209,23 @@ def test_the_store_asks_for_a_decision_exactly_where_the_table_uses_one(event: E
     needs = {E.PLAN_APPROVED: PlanDecision.APPROVE, E.PLAN_REJECTED: PlanDecision.REJECT}
     if event is E.USAGE_LIMIT:
         after = S.AWAITING_APPROVAL  # a pause counts as the state it paused in
-    undecided = transition_problems(after, S.AWAITING_APPROVAL, RunControl(run_id=RUN))
+    digest = "d" * 64
+    undecided = transition_problems(
+        after,
+        S.AWAITING_APPROVAL,
+        RunControl(run_id=RUN),
+        approval_required=True,
+        plan_digest=digest,
+    )
     assert bool(undecided) == (event in needs or event is E.CANCELLED)
     if event in needs:
         for decision in PlanDecision:
-            control = RunControl(run_id=RUN, plan_decision=decision, plan_decided_at=NOW)
-            problems = transition_problems(after, S.AWAITING_APPROVAL, control)
+            control = RunControl(
+                run_id=RUN, plan_decision=decision, plan_decided_at=NOW, plan_digest=digest
+            )
+            problems = transition_problems(
+                after, S.AWAITING_APPROVAL, control, approval_required=True, plan_digest=digest
+            )
             assert bool(problems) == (decision is not needs[event])
 
 

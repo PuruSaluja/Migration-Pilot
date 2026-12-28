@@ -3,8 +3,7 @@
 
 from __future__ import annotations
 
-import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -16,7 +15,6 @@ from mpilot.agents.router import ExplorerFlag, RoutingCounters, StickyState
 from mpilot.agents.runtime import BudgetGuard
 from mpilot.core.errors import AttemptCapError, BudgetExceededError, IllegalTransition
 from mpilot.core.types import AttemptId, LLMCallId, RunId, RunStatus, StepId, ToolCallId, Usage
-from mpilot.models.coordination import Lease
 from mpilot.models.domain import (
     Budgets,
     Ecosystem,
@@ -38,7 +36,6 @@ from mpilot.models.state import (
 from mpilot.orchestrator import base as ob
 from mpilot.testing.infra_doubles import (
     DictTable,
-    MemoryBus,
     MemoryStore,
     ScriptedOrchestrator,
     SimpleBudget,
@@ -59,7 +56,6 @@ def test_conformance() -> None:
     budget.precheck(LLMCallId("c"), _est())
     assert isinstance(budget.guard(LLMCallId("c")), BudgetGuard)
     assert isinstance(MemoryStore(), ob.RunStore)
-    assert isinstance(MemoryBus(), ob.EventBus)
 
 
 # ---------------------------------------------------------------- RunRequest
@@ -491,44 +487,6 @@ def test_store_rows_round_trip() -> None:
     assert store.get_run(RUN).branch == "mpilot/b-1"
     with pytest.raises(ValueError, match="only through a checkpoint"):
         store.save_run(_run().model_copy(update={"status": RunStatus.CLONED}), lease=lease)
-
-
-# ---------------------------------------------------------------- events
-
-
-LEASE = Lease(
-    run_id=RUN, holder="t", token=1, acquired_at=NOW, expires_at=NOW + timedelta(seconds=60)
-)
-
-
-def test_bus_replays_after_seq_then_streams_live() -> None:
-    bus = MemoryBus()
-
-    async def run() -> list[int]:
-        bus.publish(RUN, ob.EventKind.STATE_CHANGED, {"to": "CLONED"}, lease=LEASE)
-        bus.publish(RUN, ob.EventKind.LOG, {"msg": "a"}, lease=LEASE)
-        got: list[int] = []
-
-        async def consume() -> None:
-            async for ev in bus.subscribe(RUN, after_seq=1):
-                got.append(ev.seq)
-
-        task = asyncio.create_task(consume())
-        await asyncio.sleep(0)
-        bus.publish(RUN, ob.EventKind.LOG, {"msg": "b"}, lease=LEASE)
-        await asyncio.sleep(0)
-        bus.close(RUN)
-        await asyncio.wait_for(task, 1)
-        return got
-
-    assert asyncio.run(run()) == [2, 3]
-    with pytest.raises(ValueError, match="closed"):
-        bus.publish(RUN, ob.EventKind.LOG, {}, lease=LEASE)
-
-
-def test_event_seq_must_be_positive() -> None:
-    with pytest.raises(ValidationError):
-        ob.RunEventRecord(run_id=RUN, seq=0, at=NOW, kind=ob.EventKind.LOG)
 
 
 # ---------------------------------------------------------------- second review, non-blocking

@@ -2,21 +2,24 @@
 §13.1, §13.2, NFR-1..4, FR-21; B2, B5, C1, C4, C6, C7).
 
 The orchestrator owns all control flow; models only propose (§7.1). Implementations: the
-pure transition table (P3-04, tests first), the driver with checkpoints and events (P3-05),
+pure transition table (P3-04, tests first), the driver with checkpoints (P3-05b),
 the BudgetManager (P4-16), the RunStore on SQLite WAL (P1-09, P1-10), the event bus behind
-`mpilot logs --follow` and SSE (P3-05, P8-02).
+`mpilot logs --follow` and SSE (P3-05a, P8-02).
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import AsyncIterator, Sequence
 from enum import StrEnum
 from typing import Any, Protocol, Self, TypeVar, runtime_checkable
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from mpilot.agents.runtime import BudgetGuard
+from mpilot.core.errors import StoreError
 from mpilot.core.types import LLMCallId, RunId, RunStatus, StepId, Usage
 from mpilot.models.artifacts import EscalationReport, FinalVerification, MigrationNote
 from mpilot.models.coordination import Lease, Renewal, RunControl
@@ -299,7 +302,8 @@ class BudgetManager(Protocol):
     def record_sandbox_seconds(self, seconds: float) -> None: ...
 
     def pause(self) -> None:
-        """Entering PAUSED_LIMIT: stop counting wall-clock time (NFR-2)."""
+        """Entering PAUSED_LIMIT or AWAITING_APPROVAL: stop counting wall-clock time (NFR-2;
+        owner decision 2026-12-28: a human's reading time is not the run's)."""
         ...
 
     def resume(self) -> None: ...
@@ -338,7 +342,9 @@ class RunStore(Protocol):
     def save_run(self, run: Run, *, lease: Lease) -> None:
         """Update an existing run (env, base_sha, branch, ...); `KeyError` if it was never
         created. Status, paused state, spent and terminal reason are the checkpoint's
-        (`checkpoint` updates them): changing them here is a `StoreError`."""
+        (`checkpoint` updates them), `approval_required` is fixed when the run is created, and
+        `PLAN_BASIS` (spec, repository, base commit) from the moment the run waits for a plan
+        decision: changing any of them here is a `StoreError`."""
         ...
 
     def get_run(self, run_id: RunId) -> Run:
@@ -390,7 +396,9 @@ class RunStore(Protocol):
         self, run_id: RunId, *, approve: bool, reason: str | None = None
     ) -> RunControl:
         """Record the CP-1 decision (no lease needed). `StoreError` unless the run is in
-        AWAITING_APPROVAL (or paused there) and no decision was recorded yet."""
+        AWAITING_APPROVAL (or paused there) and no decision was recorded yet. The decision
+        is about the stored plan and names its `digest`. That is the plan the human read: it
+        cannot change from the moment the run waits (`put`)."""
         ...
 
     def append(self, row: AppendRow, *, lease: Lease) -> None:
@@ -401,7 +409,9 @@ class RunStore(Protocol):
 
     def put(self, row: SingleRow, *, lease: Lease) -> None:
         """Insert or replace the run's single record of this type (plan approval, PR). A
-        `Plan` whose `approved` disagrees with the recorded decision is a `StoreError`. A
+        `Plan` whose `approved` disagrees with the recorded decision is a `StoreError`, and so
+        is one whose content (`Plan.digest`) changed since the run began to wait for the
+        decision; step progress may still be updated. A
         `Baseline` is written once per run and never replaced (P0 and the flaky set are
         fixed for the run, §11.2): a second one is a `StoreError`."""
         ...
@@ -434,13 +444,31 @@ class RunStore(Protocol):
           recorded requests, on effective states (a paused run's `paused_at_state`):
           END_CANCELLED needs a cancel request, END_REJECTED a reject, and leaving
           AWAITING_APPROVAL for anything but waiting, END_ERROR or END_BUDGET_EXCEEDED an
-          approval -> `StoreError`
+          approval; with `Run.approval_required`, BUMPED and every state after it an approval
+          whatever came before -> `StoreError`
         - write the rows and the checkpoint, and update the run's status, paused state, spent
           and terminal reason from it (the checkpoint is authoritative)
+        - if the status changed, append its `state_changed` event
         - a terminal checkpoint also releases the lease: nothing can be written after it."""
         ...
 
     def latest_checkpoint(self, run_id: RunId) -> Checkpoint | None: ...
+
+    def append_event(
+        self, run_id: RunId, kind: EventKind, data: dict[str, Any], *, lease: Lease
+    ) -> RunEventRecord:
+        """Add one event to the run's log and return it with its `seq` (1, 2, 3, ... per run,
+        no gaps) and time. Fenced like every write of run state (`LeaseLostError`).
+        `StoreError` for STATE_CHANGED (only `checkpoint` writes those) and for data that
+        is not JSON."""
+        ...
+
+    def events(
+        self, run_id: RunId, *, after_seq: int = 0, limit: int = 500
+    ) -> Sequence[RunEventRecord]:
+        """The first `limit` events with `seq > after_seq`, in order. `KeyError` for an
+        unknown run. Needs no lease: any process may read."""
+        ...
 
     def add_eval(self, result: EvalResult) -> None:
         """Benchmark result rows (FR-20). DRAFT until P9-01: `EvalResult` has no `run_id` or
@@ -473,25 +501,54 @@ class RunEventRecord(_Frozen):
     data: dict[str, Any] = Field(default_factory=dict)
 
 
+def event_problem(kind: EventKind) -> str | None:
+    """Why an event of this kind may not be appended on its own. A state change is logged by
+    the checkpoint that makes it, in its transaction, so the log never claims one that did not
+    happen."""
+    if kind is EventKind.STATE_CHANGED:
+        return "state_changed events are written by the checkpoint that changes the state"
+    return None
+
+
+def event_data(data: dict[str, Any]) -> dict[str, Any]:
+    """`data` as the JSON it is stored as, so the record a publisher gets back equals the one
+    every reader sees. `StoreError` for anything JSON cannot hold."""
+    try:
+        text = json.dumps(to_jsonable_python(data), allow_nan=False)
+    except (PydanticSerializationError, ValueError) as exc:
+        raise StoreError(f"event data must be JSON: {exc}") from exc
+    result: dict[str, Any] = json.loads(text)
+    return result
+
+
+def state_changed(before: RunStatus, cp: Checkpoint) -> dict[str, Any]:
+    """The data of a STATE_CHANGED event: states only. Why a run ended is on the run
+    (`terminal_reason`), which may quote repository output."""
+    return {"from": before.value, "to": cp.status.value, "checkpoint": cp.seq}
+
+
 @runtime_checkable
 class EventBus(Protocol):
-    """Run events for `mpilot logs --follow`, SSE and the UI (P3-05, P8-02).
+    """Run events for `mpilot logs --follow`, SSE and the UI (P3-05a, P8-02). Implemented by
+    `orchestrator/events.py` over the store's `run_events` table.
 
-    Durable first: `publish` writes the record to its own table (`run_events`, added with the
-    bus in P3-05 as a new migration) and only then hands it to subscribers, so a replay with
+    Durable first: subscribers are only ever given what is in the table, so a replay with
     `after_seq` never misses an event a live subscriber saw, across processes and restarts.
-    Events are a view: run state is the checkpoint, never the event stream."""
+    Events are a view: run state is the checkpoint, never the event stream. A state change is
+    the checkpoint's own event (`RunStore.checkpoint`), never published here."""
 
     def publish(
         self, run_id: RunId, kind: EventKind, data: dict[str, Any], *, lease: Lease
     ) -> RunEventRecord:
         """Persist, then fan out one event; the bus assigns `seq` and `at`. Fenced like every
         write of run state: only the process driving the run publishes, so a stalled driver
-        that was taken over cannot add events (`LeaseLostError`; the store-backed bus checks
-        the lease in the insert's transaction, P3-05)."""
+        that was taken over cannot add events (`LeaseLostError`, checked in the insert's
+        transaction)."""
         ...
 
     def subscribe(self, run_id: RunId, *, after_seq: int = 0) -> AsyncIterator[RunEventRecord]:
-        """Every event with `seq > after_seq`, in order, then live ones until the run ends.
-        `after_seq` is how an SSE client reconnects (Last-Event-ID, P8-02)."""
+        """Every event with `seq > after_seq`, in order, then live ones until the run ends;
+        the event of its ending is the last. A paused run has not ended. `KeyError` at once
+        for an unknown run. `after_seq` is how an SSE client reconnects (Last-Event-ID,
+        P8-02)."""
         ...

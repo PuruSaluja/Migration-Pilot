@@ -2590,6 +2590,11 @@
       }),
       'additionalProperties': False,
       'properties': dict({
+        'approval_required': dict({
+          'default': False,
+          'title': 'Approval Required',
+          'type': 'boolean',
+        }),
         'base_sha': dict({
           'anyOf': list([
             dict({

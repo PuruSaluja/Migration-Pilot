@@ -43,6 +43,7 @@ from mpilot.models.tables import (
     DbTestResult,
     DbToolCall,
 )
+from mpilot.orchestrator.base import RunEventRecord
 
 # ---------------------------------------------------------------- fixtures and row builders
 
@@ -227,6 +228,7 @@ MODELS: dict[str, type] = {
     "EscalationReport": artifacts.EscalationReport,
     "Lease": coordination.Lease,
     "RunControl": coordination.RunControl,
+    "RunEventRecord": RunEventRecord,
 }
 #: Columns that are not copied from a field of the model.
 BOOKKEEPING = {"seq", "recorded_at", "doc"}

@@ -14,6 +14,8 @@ Conventions:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from enum import StrEnum
 from typing import Annotated, Any, ClassVar, Literal, Self
@@ -190,6 +192,9 @@ class Run(DomainModel):
     terminal_reason: str | None = None
     paused_at_state: RunStatus | None = None
     config_hash: str  # prompts + models + settings (NFR-5)
+    #: `--approve-plan` (CP-1). Fixed when the run is created: the store refuses to change it,
+    #: and refuses every state that carries out the plan until an approval is recorded.
+    approval_required: bool = False
 
     @model_validator(mode="after")
     def _check(self) -> Self:
@@ -422,6 +427,16 @@ class Plan(DomainModel):
         if len(set(orders)) != len(orders):
             raise ValueError("plan step orders are unique (steps begin in plan order, §9.5)")
         return self
+
+    @property
+    def digest(self) -> str:
+        """SHA-256 of what a human approves at CP-1: everything in the plan but the answer
+        (`approved`) and the progress (each step's `status` and `attempts`). An approval is
+        bound to it, so a plan that changed afterwards is a different plan, whatever its id."""
+        content = self.model_dump(
+            mode="json", exclude={"approved": True, "steps": {"__all__": {"status", "attempts"}}}
+        )
+        return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
 
     @property
     def flag_justifications(self) -> dict[str, str]:

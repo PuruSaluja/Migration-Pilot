@@ -2,7 +2,7 @@
 
 Status: **frozen at the Phase 1 gate (P1-12d, 2026-11-20).** §4–§11 are real code (P1-07: §4–§6, §8; P1-08: §7, §9–§11; P1-12a–d: the gate fixes). Signatures below are summaries; the docstrings in the named modules are authoritative.
 Changing a frozen interface is a spec change (SPEC §18 rule 5): record it in `PROGRESS.md` (and in SPEC §20 when it touches a [REC] decision or §12), update this file in the same change, and have `spec-reviewer` check it.
-Still **drafts**, which later phases may change by recording it here: §11's knowledge interfaces (Phases 2–5), `RunStore.add_eval`/`evals` and `EvalResult` (P9-01), and the `run_events` table behind `EventBus` (P3-05). Migration `0001` is frozen too: schema changes are new revisions.
+Still **drafts**, which later phases may change by recording it here: §11's knowledge interfaces (Phases 2–5), and `RunStore.add_eval`/`evals` and `EvalResult` (P9-01). Migration `0001` is frozen too: schema changes are new revisions.
 The signatures assume the proposals in `docs/decisions.md`, referenced below as A1, B2 and so on.
 
 ## 1. Processes and trust boundaries
@@ -609,6 +609,8 @@ class EscalationReport(ArtifactModel):                                          
 class RunStore(Protocol):                            # SQLite WAL (P1-10); every write of run state is fenced
     def create_run(self, run: Run) -> None: ...
     def save_run(self, run: Run, *, lease: Lease) -> None: ...      # may not change CHECKPOINT_OWNED fields
+                                                                    # or approval_required, nor PLAN_BASIS once a
+                                                                    # plan decision is asked for (P3-05a)
     def get_run(self, run_id: RunId) -> Run: ...; def list_runs(self) -> Sequence[Run]: ...
     # coordination (P1-12c): LeaseLostError for a write whose lease is not the current one
     def acquire_lease(self, run_id: RunId, holder: str, *, ttl_s: float) -> Lease: ...   # LeaseHeldError for
@@ -621,9 +623,10 @@ class RunStore(Protocol):                            # SQLite WAL (P1-10); every
     def request_cancel(self, run_id: RunId, *, reason: str | None = None) -> RunControl: ...   # no lease;
                                                                     # first request kept; no-op once ended
     def request_plan_decision(self, run_id: RunId, *, approve: bool, reason: str | None = None) -> RunControl: ...
-                                                                    # only in AWAITING_APPROVAL, only once
+                                                                    # only in AWAITING_APPROVAL, only once; about
+                                                                    # the stored plan (records its digest)
     def append(self, row: AppendRow, *, lease: Lease) -> None: ...
-    def put(self, row: SingleRow, *, lease: Lease) -> None: ...     # a Plan's approved must match plan_problem;
+    def put(self, row: SingleRow, *, lease: Lease) -> None: ...     # a Plan must pass plan_problem;
                                                                     # a Baseline once per run, never replaced
     def rows(self, run_id: RunId, kind: type[RowT]) -> Sequence[RowT]: ...
     def append_final_verification(self, run_id: RunId, result: FinalVerification, *, lease: Lease) -> None: ...
@@ -631,8 +634,12 @@ class RunStore(Protocol):                            # SQLite WAL (P1-10); every
     def checkpoint(self, cp: Checkpoint, *, lease: Lease, rows: Sequence[AppendRow] = ()) -> None: ...
         # one atomic step: fence -> a recorded cancel refuses all but END_CANCELLED (CancelRequestedError,
         # nothing written) -> covers + transition_problems (StoreError) -> rows + checkpoint + the run's
-        # status/paused/spent/terminal_reason -> a terminal checkpoint releases the lease
+        # status/paused/spent/terminal_reason -> a STATE_CHANGED event if the status changed ->
+        # a terminal checkpoint releases the lease
     def latest_checkpoint(self, run_id: RunId) -> Checkpoint | None: ...
+    def append_event(self, run_id: RunId, kind: EventKind, data: dict[str, Any], *, lease: Lease) -> RunEventRecord: ...
+        # seq = 1, 2, 3, ... per run; data as JSON; STATE_CHANGED refused (only checkpoint writes it)
+    def events(self, run_id: RunId, *, after_seq: int = 0, limit: int = 500) -> Sequence[RunEventRecord]: ...
     def add_eval(self, result: EvalResult) -> None: ...; def evals(self, suite: str) -> Sequence[EvalResult]: ...
         # DRAFT until P9-01: EvalResult gains run_id and bench_id (new migration); these may change
 
@@ -645,26 +652,35 @@ class Lease(BaseModel, frozen=True):                 # one per run, updated in p
 class RunControl(BaseModel, frozen=True):            # requests from other processes, each made once
     run_id: RunId; cancel_requested_at: datetime | None; cancel_reason: str | None
     plan_decision: PlanDecision | None; plan_reason: str | None; plan_decided_at: datetime | None
+    plan_digest: str | None                          # Plan.digest of the plan decided on; set with the decision
     cancel_requested -> bool
 def take_lease(current: Lease | None, run_id: RunId, holder: str, *, now: datetime, ttl_s: float) -> Lease: ...
 def check_fence(current: Lease | None, lease: Lease, run_id: RunId) -> Lease: ...   # expiry alone never refuses
 def renew(current: Lease | None, lease: Lease, *, now: datetime, ttl_s: float) -> Lease: ...
-def transition_problems(new_state: RunStatus, previous: RunStatus, control: RunControl) -> list[str]: ...
+CARRIES_OUT_THE_PLAN = {BUMPED, CODEMODS_APPLIED, REPAIR_LOOP, INTEGRITY_CHECK, REVIEW, PR_OPENED, END_SUCCESS}
+def transition_problems(new_state: RunStatus, previous: RunStatus, control: RunControl, *,
+                        approval_required: bool, plan_digest: str | None) -> list[str]: ...
     # effective states (a paused run's paused_at_state): END_CANCELLED needs a cancel request,
     # END_REJECTED a reject; from AWAITING_APPROVAL only waiting, END_ERROR, END_BUDGET_EXCEEDED and
-    # those two go without an approve
-def plan_problem(plan_approved: bool | None, control: RunControl) -> str | None: ...   # Plan.approved = recorded decision
+    # those two go without an approve; AWAITING_APPROVAL needs a stored plan; with approval_required,
+    # CARRIES_OUT_THE_PLAN needs an approve from any state, and an approve must be of the stored plan
+def plan_problem(plan: Plan, stored: Plan | None, state: RunStatus, control: RunControl) -> str | None: ...
+    # Plan.approved = the recorded decision; Plan.digest fixed from AWAITING_APPROVAL on
+def plan_decision_problem(run: Run, control: RunControl, stored: Plan | None) -> str | None: ...
+PLAN_BASIS = ("spec", "repo_url", "base_sha")        # what a plan is for; frozen with it
+def run_change_problem(stored: Run, new: Run, control: RunControl) -> str | None: ...   # what save_run may not change
 class Renewal(BaseModel, frozen=True): lease: Lease; control: RunControl
 def run_following(run: Run, cp: Checkpoint) -> Run: ...   # CHECKPOINT_OWNED = status, paused_at_state,
                                                           # spent, terminal_reason, taken from cp
 
 class EventKind(StrEnum): STATE_CHANGED; ROUTING_DECISION; LLM_CALL; TOOL_CALL; VERIFY; CHECKPOINT; APPROVAL_REQUESTED; LOG
 class RunEventRecord(BaseModel, frozen=True): run_id: RunId; seq: int; at: datetime; kind: EventKind; data: dict
-class EventBus(Protocol):                          # durable first: publish writes run_events (P3-05, new
-                                                   # migration), then fans out; events are a view, never state
+class EventBus(Protocol):                          # orchestrator/events.py StoreEventBus(store, poll_s=0.25):
+                                                   # a subscriber reads run_events, then polls it; events are
+                                                   # a view, never state
     def publish(self, run_id: RunId, kind: EventKind, data: dict[str, Any], *, lease: Lease) -> RunEventRecord: ...
         # assigns seq; fenced like every write of run state
-    def subscribe(self, run_id: RunId, *, after_seq: int = 0) -> AsyncIterator[RunEventRecord]: ...  # replay + live
+    def subscribe(self, run_id: RunId, *, after_seq: int = 0) -> AsyncIterator[RunEventRecord]: ...  # replay, then live until the run ends; its ending is the last
 
 # models/state.py
 def sticky_scope(step_id: StepId | None, state: RunStatus) -> str: ...   # "step/<id>" or "phase/<STATE>"
@@ -719,7 +735,7 @@ def latest_output(calls: Sequence[LLMCall], role: Role) -> dict[str, Any] | None
 **Coordination (P1-12c).** One driver per run: whatever drives a run (`mpilot run`, `resume`,
 `approve`, `cancel` with no live driver, the API) first takes the run's lease, keeps that one
 lease, and renews it at least once every ttl/3 from a heartbeat that also runs during long tool
-calls and while waiting for approval (SPEC §10.1: 60 s, every 20 s; P3-05 makes it a setting). A
+calls and while waiting for approval (SPEC §10.1: 60 s, every 20 s; P3-05b makes it a setting). A
 live lease is never handed out again, not even to the same holder name. Every write of the
 run's state carries the lease, and the store checks it in the write's own transaction, so a driver
 that stalled past its lease and was taken over can write nothing, ever. `mpilot cancel` and
@@ -732,7 +748,8 @@ checkpoint wins even after the PR was opened (the PR stays a draft). The
 store refuses END_CANCELLED without a request, END_REJECTED without a reject, leaving
 AWAITING_APPROVAL (a pause counts as the state it pauses in) for anything but END_ERROR or
 END_BUDGET_EXCEEDED without an approval, a `Plan.approved` that disagrees with the recorded
-decision (CP-1 is a human decision), and anything after a terminal checkpoint. The checkpoint is authoritative: it sets the run's status, paused state, spent and
+decision (CP-1 is a human decision), a plan whose content (`Plan.digest`) changed since the run
+began to wait, a change to what it was made for (`PLAN_BASIS`) since then, BUMPED or anything after it without an approval when `Run.approval_required`, and anything after a terminal checkpoint. The checkpoint is authoritative: it sets the run's status, paused state, spent and
 terminal reason in the same transaction, and `save_run` may not change them. A role call's row
 should go in the same `checkpoint(..., rows=[row])` call as the checkpoint that folds it in;
 `resume_point`'s reconciliation stays as the backstop for rows written on their own (the ToolHost's
@@ -774,6 +791,7 @@ their parent's `doc`.
 | `migration_notes` | `MigrationNote`, one row per `write_note` call; the current note for a key is its highest `seq` | append-only |
 | `eval_results` | `EvalResult` (bench rows, no run FK) | append-only |
 | `run_leases`, `run_controls` | `Lease`, `RunControl` (P1-12c; every field a column, no `doc`) | one per run, updated in place; a lease row is never deleted, so its token only rises |
+| `run_events` | `RunEventRecord`, PK `(run_id, seq)` (P3-05a; every field a column, no `doc`) | append-only |
 
 Append-only tables have `seq` (insertion order) and `recorded_at` (the store's `Clock`, UTC). Child
 tables cascade from `runs`. NFR-12 is repeated as CHECK constraints (tier opus/sonnet, effort
@@ -787,7 +805,7 @@ named constraints. SQLite needs `enable_sqlite_fks(engine)` for foreign keys; P1
 same on an open connection, and `upgrade_sql`/`downgrade_sql` that print the SQL for any dialect
 without a server). `0001_initial_schema` is generated, then frozen (it imports no app code). It was
 amended at the Phase 1 gate (P1-12a, P1-12b), before any database existed outside tests; from the gate on,
-every schema change is a new revision. A test compares the migrated schema to `tables.py`, so
+every schema change is a new revision (`0002`: `run_events`, `run_controls.plan_digest`). A test compares the migrated schema to `tables.py`, so
 changing a table without a new revision fails the build.
 
 ### The SQLite store (`models/store.py`, P1-10)
@@ -808,7 +826,7 @@ SQLite-specific.
 - `MemoryStore` (the double) runs the same contract tests as the real store.
 
 `Clock` is `core/clock.py` (P1-02).
-Test doubles: `DictTable`, `ScriptedOrchestrator`, `SimpleBudget`, `MemoryStore`, `MemoryBus`.
+Test doubles: `DictTable`, `ScriptedOrchestrator`, `SimpleBudget`, `MemoryStore` (with `StoreEventBus` over it for events).
 
 ## 11. Verification and knowledge (`verify/base.py`, `knowledge/base.py`)
 

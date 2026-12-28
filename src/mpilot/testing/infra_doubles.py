@@ -4,12 +4,12 @@ orchestrator, store, events, budgets, verification, knowledge).
 In `src` so `mypy --strict` proves conformance (`_static_conformance` at the bottom). They
 are in-memory and deliberately simple: no containment, no git, no Docker. The real
 implementations are the Phase 2-5 tasks named in each interface module. The in-memory
-store, bus, workspace and mirror are meant for reuse by orchestrator tests (P3-05).
+store, workspace and mirror are meant for reuse by orchestrator tests (P3-05b); for events, put
+`StoreEventBus` over the store.
 """
 
 from __future__ import annotations
 
-import asyncio
 import fnmatch
 import hashlib
 from collections import defaultdict
@@ -30,7 +30,6 @@ from mpilot.core.errors import (
     CancelRequestedError,
     CredentialRefusedError,
     IllegalTransition,
-    LeaseLostError,
     PathEscapeError,
     PushRefusedError,
     RunEndedError,
@@ -70,14 +69,15 @@ from mpilot.models.artifacts import (
     check_rel_path,
 )
 from mpilot.models.coordination import (
-    CHECKPOINT_OWNED,
     Lease,
     PlanDecision,
     Renewal,
     RunControl,
     check_fence,
+    plan_decision_problem,
     plan_problem,
     renew,
+    run_change_problem,
     run_following,
     take_lease,
     transition_problems,
@@ -106,7 +106,11 @@ from mpilot.orchestrator.base import (
     RunEventRecord,
     RunRequest,
     SingleRow,
+    event_data,
+    event_problem,
+    state_changed,
 )
+from mpilot.orchestrator.events import StoreEventBus
 from mpilot.policy.gate import TreeReader
 from mpilot.sandbox.base import (
     CacheMode,
@@ -721,6 +725,11 @@ class MemoryStore:
         default_factory=lambda: defaultdict(list)
     )
 
+    event_log: dict[RunId, list[RunEventRecord]] = field(default_factory=lambda: defaultdict(list))
+
+    def _plan(self, run_id: RunId) -> Plan | None:
+        return cast("Plan | None", self.singles.get((run_id, Plan)))
+
     def _fence(self, lease: Lease, run_id: RunId) -> Lease:
         if run_id not in self.runs:
             raise StoreError(f"no run {run_id}")
@@ -736,9 +745,9 @@ class MemoryStore:
             raise KeyError(run.id)
         self._fence(lease, run.id)
         stored = self.runs[run.id]
-        changed = [f for f in CHECKPOINT_OWNED if getattr(stored, f) != getattr(run, f)]
-        if changed:
-            raise StoreError(f"{', '.join(changed)} change only through a checkpoint")
+        problem = run_change_problem(stored, run, self.control(run.id))
+        if problem:
+            raise StoreError(problem)
         self.runs[run.id] = run
 
     def get_run(self, run_id: RunId) -> Run:
@@ -791,17 +800,17 @@ class MemoryStore:
         self, run_id: RunId, *, approve: bool, reason: str | None = None
     ) -> RunControl:
         control = self.control(run_id)
-        run = self.runs[run_id]
-        if (run.paused_at_state or run.status) is not RunStatus.AWAITING_APPROVAL:
-            raise StoreError(f"run {run_id} is not awaiting plan approval ({run.status})")
-        if control.plan_decision is not None:
-            raise StoreError(f"run {run_id}'s plan was already decided: {control.plan_decision}")
+        plan = self._plan(run_id)
+        problem = plan_decision_problem(self.runs[run_id], control, plan)
+        if problem or plan is None:
+            raise StoreError(problem)
         control = RunControl.model_validate(
             {
                 **control.model_dump(),
                 "plan_decision": PlanDecision.APPROVE if approve else PlanDecision.REJECT,
                 "plan_reason": reason,
                 "plan_decided_at": self.clock.now(),
+                "plan_digest": plan.digest,
             }
         )
         self.controls[run_id] = control
@@ -816,7 +825,13 @@ class MemoryStore:
         if isinstance(row, Baseline) and (row.run_id, Baseline) in self.singles:
             raise StoreError(f"run {row.run_id} already has its baseline")
         if isinstance(row, Plan):
-            problem = plan_problem(row.approved, self.control(row.run_id))
+            run = self.runs[row.run_id]
+            problem = plan_problem(
+                row,
+                self._plan(row.run_id),
+                run.paused_at_state or run.status,
+                self.control(row.run_id),
+            )
             if problem:
                 raise StoreError(problem)
         self.singles[(row.run_id, type(row))] = row
@@ -845,7 +860,14 @@ class MemoryStore:
         prev = self.checkpoints.get(cp.run_id)
         problems = [] if prev is None else cp.covers(prev)
         was = prev.unit_key[0] if prev is not None else run.paused_at_state or run.status
-        problems += transition_problems(cp.unit_key[0], was, control)
+        plan = self._plan(cp.run_id)
+        problems += transition_problems(
+            cp.unit_key[0],
+            was,
+            control,
+            approval_required=run.approval_required,
+            plan_digest=None if plan is None else plan.digest,
+        )
         problems += [
             f"row for {r.run_id} in a checkpoint of {cp.run_id}"
             for r in rows
@@ -856,67 +878,42 @@ class MemoryStore:
         self.appended[cp.run_id].extend(rows)
         self.checkpoints[cp.run_id] = cp
         self.runs[cp.run_id] = run_following(run, cp)
+        if cp.status is not run.status:
+            self._add_event(cp.run_id, EventKind.STATE_CHANGED, state_changed(run.status, cp))
         if cp.status.is_terminal:
             self.leases[cp.run_id] = held.model_copy(update={"released_at": self.clock.now()})
 
     def latest_checkpoint(self, run_id: RunId) -> Checkpoint | None:
         return self.checkpoints.get(run_id)
 
+    def _add_event(self, run_id: RunId, kind: EventKind, data: dict[str, Any]) -> RunEventRecord:
+        log = self.event_log[run_id]
+        record = RunEventRecord(
+            run_id=run_id, seq=len(log) + 1, at=self.clock.now(), kind=kind, data=event_data(data)
+        )
+        log.append(record)
+        return record
+
+    def append_event(
+        self, run_id: RunId, kind: EventKind, data: dict[str, Any], *, lease: Lease
+    ) -> RunEventRecord:
+        problem = event_problem(kind)
+        if problem:
+            raise StoreError(problem)
+        self._fence(lease, run_id)
+        return self._add_event(run_id, kind, data)
+
+    def events(
+        self, run_id: RunId, *, after_seq: int = 0, limit: int = 500
+    ) -> Sequence[RunEventRecord]:
+        self.get_run(run_id)
+        return [e for e in self.event_log[run_id] if e.seq > after_seq][:limit]
+
     def add_eval(self, result: EvalResult) -> None:
         self.eval_rows.append(result)
 
     def evals(self, suite: str) -> Sequence[EvalResult]:
         return [r for r in self.eval_rows if r.suite == suite]
-
-
-@dataclass
-class MemoryBus:
-    """Keeps every event; subscribers replay after `after_seq`, then wait for more until
-    `close(run_id)`. Single event loop, like the orchestrator (C4)."""
-
-    events: dict[RunId, list[RunEventRecord]] = field(default_factory=lambda: defaultdict(list))
-    closed: set[RunId] = field(default_factory=set)
-    _signal: asyncio.Event | None = None
-
-    def _notify(self) -> None:
-        if self._signal is not None:
-            self._signal.set()
-            self._signal = None
-
-    def _wait(self) -> asyncio.Event:
-        if self._signal is None:
-            self._signal = asyncio.Event()
-        return self._signal
-
-    def publish(
-        self, run_id: RunId, kind: EventKind, data: dict[str, Any], *, lease: Lease
-    ) -> RunEventRecord:
-        if lease.run_id != run_id:
-            raise LeaseLostError(f"a lease for {lease.run_id} cannot publish for {run_id}")
-        if run_id in self.closed:
-            raise ValueError(f"run {run_id} is closed")
-        seq = len(self.events[run_id]) + 1
-        ev = RunEventRecord(run_id=run_id, seq=seq, at=datetime.now(UTC), kind=kind, data=data)
-        self.events[run_id].append(ev)
-        self._notify()
-        return ev
-
-    def close(self, run_id: RunId) -> None:
-        self.closed.add(run_id)
-        self._notify()
-
-    async def _gen(self, run_id: RunId, after_seq: int) -> AsyncIterator[RunEventRecord]:
-        sent = after_seq
-        while True:
-            for ev in self.events[run_id][sent:]:
-                sent = ev.seq
-                yield ev
-            if run_id in self.closed:
-                return
-            await self._wait().wait()
-
-    def subscribe(self, run_id: RunId, *, after_seq: int = 0) -> AsyncIterator[RunEventRecord]:
-        return self._gen(run_id, after_seq)
 
 
 # ---------------------------------------------------------------- verification and knowledge
@@ -1045,7 +1042,7 @@ def _static_conformance(  # pragma: no cover - checked by mypy, never called
     orch: ScriptedOrchestrator,
     budget: SimpleBudget,
     store: MemoryStore,
-    bus: MemoryBus,
+    bus: StoreEventBus,
     verifier: StaticVerifier,
     detector: StaticDetector,
     registry: StaticRegistry,

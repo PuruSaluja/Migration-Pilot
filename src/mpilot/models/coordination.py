@@ -11,6 +11,12 @@ SPEC §10.1, §13.1, FR-21, NFR-4, C6).
   at its next checkpoint (the store refuses anything but END_CANCELLED from then on) and
   polls for a plan decision while it waits in AWAITING_APPROVAL. With no live driver, the
   requesting process takes the lease and applies the request itself.
+- **CP-1.** A plan decision names the plan it is about by its content (`Plan.digest`). The
+  plan cannot change from the moment the run waits for the decision, so what the human reads
+  is what the decision covers, and neither can what the plan is for (`PLAN_BASIS`: the
+  migration target, the repository, the base commit). A run created with `approval_required`
+  never reaches a state that carries out the plan without a recorded approval of the stored
+  plan (P3-05a).
 
 The rules are pure functions here, so the SQLite store and the in-memory double apply exactly
 the same ones.
@@ -26,7 +32,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 
 from mpilot.core.errors import LeaseHeldError, LeaseLostError
 from mpilot.core.types import RunId, RunStatus
-from mpilot.models.domain import PositiveInt, Run
+from mpilot.models.domain import Plan, PositiveInt, Run
 from mpilot.models.state import Checkpoint
 
 
@@ -72,13 +78,18 @@ class RunControl(_Frozen):
     plan_decision: PlanDecision | None = None
     plan_reason: str | None = None
     plan_decided_at: AwareDatetime | None = None
+    #: `Plan.digest` of the plan that was decided on.
+    plan_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
     def _check(self) -> Self:
         if self.cancel_reason is not None and self.cancel_requested_at is None:
             raise ValueError("cancel_reason needs a cancel request")
-        if (self.plan_decision is None) != (self.plan_decided_at is None):
-            raise ValueError("plan_decision and plan_decided_at are set together")
+        if (
+            len({v is None for v in (self.plan_decision, self.plan_decided_at, self.plan_digest)})
+            > 1
+        ):
+            raise ValueError("plan_decision, plan_decided_at and plan_digest are set together")
         if self.plan_reason is not None and self.plan_decision is None:
             raise ValueError("plan_reason needs a plan decision")
         return self
@@ -142,19 +153,46 @@ _WITHOUT_APPROVAL = frozenset(
 )
 
 
+#: The states in which the plan is being, or has been, carried out: BUMPED (the first change to
+#: the tree is made) to a success. The bump itself runs in PLANNED (§7.4), where the store cannot
+#: see it: the driver has to look for the approval before it starts the bump, not only here.
+CARRIES_OUT_THE_PLAN = frozenset(
+    {
+        RunStatus.BUMPED,
+        RunStatus.CODEMODS_APPLIED,
+        RunStatus.REPAIR_LOOP,
+        RunStatus.INTEGRITY_CHECK,
+        RunStatus.REVIEW,
+        RunStatus.PR_OPENED,
+        RunStatus.END_SUCCESS,
+    }
+)
+
+
 def transition_problems(
-    new_state: RunStatus, previous: RunStatus, control: RunControl
+    new_state: RunStatus,
+    previous: RunStatus,
+    control: RunControl,
+    *,
+    approval_required: bool,
+    plan_digest: str | None,
 ) -> list[str]:
     """What a checkpoint moving the run from `previous` to `new_state` needs from the
     recorded requests. Both are effective states: the state a paused run paused in
     (`Checkpoint.unit_key[0]`), so a pause can never stand in for leaving a state. A pending
     cancel is not listed here: the store raises `CancelRequestedError` for it first.
+    `approval_required` is the run's, `plan_digest` the stored plan's (None = no plan).
 
     - END_CANCELLED only after a cancel request (C6): a driver cannot invent one.
     - END_REJECTED only after a recorded reject.
     - From AWAITING_APPROVAL, anything outside `_WITHOUT_APPROVAL` only after a recorded
       approve: CP-1 is a human decision (§11.5), never the driver's.
+    - AWAITING_APPROVAL needs a stored plan: there must be something to decide on.
+    - With `approval_required`, `CARRIES_OUT_THE_PLAN` only after a recorded approve, whatever
+      the previous state: a driver that skips the wait is refused too.
+    - Those states never with an approval of another plan than the stored one.
     """
+    approved = control.plan_decision is PlanDecision.APPROVE
     problems: list[str] = []
     if new_state is RunStatus.END_CANCELLED and not control.cancel_requested:
         problems.append("END_CANCELLED needs a recorded cancel request")
@@ -163,20 +201,50 @@ def transition_problems(
     if (
         previous is RunStatus.AWAITING_APPROVAL
         and new_state not in _WITHOUT_APPROVAL
-        and control.plan_decision is not PlanDecision.APPROVE
+        and not approved
     ):
         problems.append(f"leaving AWAITING_APPROVAL for {new_state} needs a recorded approval")
+    if new_state is RunStatus.AWAITING_APPROVAL and plan_digest is None:
+        problems.append("AWAITING_APPROVAL with no plan to approve")
+    if new_state in CARRIES_OUT_THE_PLAN:
+        if approval_required and not approved:
+            problems.append(f"{new_state} needs a recorded approval of the plan (--approve-plan)")
+        if approved and control.plan_digest != plan_digest:
+            problems.append(f"{new_state}: the stored plan is not the one that was approved")
     return problems
 
 
-def plan_problem(plan_approved: bool | None, control: RunControl) -> str | None:
-    """A stored `Plan.approved` must agree with the recorded decision: the driver copies the
-    human's answer, it never makes one up (CP-1)."""
-    if plan_approved is None:
-        return None
-    expected = PlanDecision.APPROVE if plan_approved else PlanDecision.REJECT
-    if control.plan_decision is not expected:
-        return f"Plan.approved={plan_approved} without a recorded {expected} decision (CP-1)"
+def plan_problem(
+    plan: Plan, stored: Plan | None, state: RunStatus, control: RunControl
+) -> str | None:
+    """Why `plan` may not be stored over `stored` (CP-1), in the effective state `state`:
+
+    - its `approved` must agree with the recorded decision: the driver copies the human's
+      answer, it never makes one up
+    - from the moment the run waits for a decision its content (`Plan.digest`) is fixed: a
+      human reads it, and then their answer covers exactly that. Step progress may change.
+    """
+    if plan.approved is not None:
+        expected = PlanDecision.APPROVE if plan.approved else PlanDecision.REJECT
+        if control.plan_decision is not expected:
+            return f"Plan.approved={plan.approved} without a recorded {expected} decision (CP-1)"
+    fixed = control.plan_digest
+    if fixed is None and state is RunStatus.AWAITING_APPROVAL and stored is not None:
+        fixed = stored.digest
+    if fixed is not None and plan.digest != fixed:
+        return "the plan cannot change once a human was asked to approve it (CP-1)"
+    return None
+
+
+def plan_decision_problem(run: Run, control: RunControl, stored: Plan | None) -> str | None:
+    """Why a plan decision may not be recorded now: it is made once, only while the run waits
+    for it, and about a plan that exists (CP-1)."""
+    if (run.paused_at_state or run.status) is not RunStatus.AWAITING_APPROVAL:
+        return f"run {run.id} is not awaiting plan approval ({run.status})"
+    if control.plan_decision is not None:
+        return f"run {run.id}'s plan was already decided: {control.plan_decision}"
+    if stored is None:
+        return f"run {run.id} has no plan to decide on"
     return None
 
 
@@ -191,6 +259,27 @@ class Renewal(_Frozen):
 
 #: `Run` fields only a checkpoint may change.
 CHECKPOINT_OWNED = ("status", "paused_at_state", "spent", "terminal_reason")
+
+
+#: `Run` fields a plan is made for. They are fixed with the plan: from the moment the run waits
+#: for a decision. Before that they may still be filled in. `env` is not one of them: it says how
+#: to run the repository, and the migration may have to change it (a runtime version, a lockfile).
+PLAN_BASIS = ("spec", "repo_url", "base_sha")
+
+
+def run_change_problem(stored: Run, new: Run, control: RunControl) -> str | None:
+    """Why `save_run` may not replace `stored` with `new`."""
+    if stored.approval_required != new.approval_required:
+        return "approval_required is fixed when the run is created (CP-1)"
+    changed = [f for f in CHECKPOINT_OWNED if getattr(stored, f) != getattr(new, f)]
+    if changed:
+        return f"{', '.join(changed)} change only through a checkpoint (it is authoritative)"
+    waiting = (stored.paused_at_state or stored.status) is RunStatus.AWAITING_APPROVAL
+    if waiting or control.plan_decision is not None:
+        changed = [f for f in PLAN_BASIS if getattr(stored, f) != getattr(new, f)]
+        if changed:
+            return f"{', '.join(changed)} cannot change once a human was asked to approve (CP-1)"
+    return None
 
 
 def run_following(run: Run, cp: Checkpoint) -> Run:

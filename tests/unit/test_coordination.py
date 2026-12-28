@@ -165,8 +165,13 @@ def test_run_control_invariants() -> None:
 
 NONE = RunControl(run_id=RUN)
 CANCEL = RunControl(run_id=RUN, cancel_requested_at=T0)
-APPROVED = RunControl(run_id=RUN, plan_decision=PlanDecision.APPROVE, plan_decided_at=T0)
-REJECTED = RunControl(run_id=RUN, plan_decision=PlanDecision.REJECT, plan_decided_at=T0)
+DIGEST = "d" * 64
+APPROVED = RunControl(
+    run_id=RUN, plan_decision=PlanDecision.APPROVE, plan_decided_at=T0, plan_digest=DIGEST
+)
+REJECTED = RunControl(
+    run_id=RUN, plan_decision=PlanDecision.REJECT, plan_decided_at=T0, plan_digest=DIGEST
+)
 S = RunStatus
 
 
@@ -193,7 +198,8 @@ S = RunStatus
     ],
 )
 def test_transition_rules(new: RunStatus, was: RunStatus, control: RunControl, ok: bool) -> None:
-    assert (transition_problems(new, was, control) == []) is ok
+    problems = transition_problems(new, was, control, approval_required=False, plan_digest=DIGEST)
+    assert (problems == []) is ok
 
 
 def test_a_terminal_checkpoint_is_final() -> None:
@@ -485,6 +491,7 @@ def test_with_no_live_driver_the_canceller_ends_the_run_itself(
 def awaiting(store: RunStore) -> Lease:
     store.create_run(run(status=RunStatus.PLANNED, paused_at_state=None))
     held = store.acquire_lease(RUN, "mpilot run --approve-plan", ttl_s=TTL)
+    store.put(sample(d.Plan, run_id=RUN, approved=None), lease=held)
     store.checkpoint(state(1, RunStatus.AWAITING_APPROVAL), lease=held)
     return held
 
@@ -569,7 +576,6 @@ def test_a_stored_plan_approval_must_match_the_recorded_decision(
 ) -> None:
     with pytest.raises(StoreError, match="without a recorded approve"):
         store.put(sample(d.Plan, run_id=RUN, approved=True), lease=awaiting)
-    store.put(sample(d.Plan, run_id=RUN, approved=None), lease=awaiting)
     store.request_plan_decision(RUN, approve=True)
     with pytest.raises(StoreError, match="without a recorded reject"):
         store.put(sample(d.Plan, run_id=RUN, approved=False), lease=awaiting)
@@ -655,6 +661,7 @@ def test_a_cancel_reaches_a_driver_waiting_for_approval_through_its_heartbeat(db
     def wait_for_approval() -> None:
         held = driver.acquire_lease(RUN, "mpilot run --approve-plan", ttl_s=60)
         try:
+            driver.put(sample(d.Plan, run_id=RUN, approved=None), lease=held)
             driver.checkpoint(state(1, RunStatus.AWAITING_APPROVAL), lease=held)
             waiting.set()
             for _ in range(10_000):

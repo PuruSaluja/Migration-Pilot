@@ -528,6 +528,7 @@ class DbRunControl(Base):
     plan_decision: Mapped[str | None] = mapped_column(String)
     plan_reason: Mapped[str | None] = mapped_column(Text)
     plan_decided_at: Mapped[datetime | None]
+    plan_digest: Mapped[str | None] = mapped_column(String)
 
     __table_args__ = (
         CheckConstraint(
@@ -538,9 +539,30 @@ class DbRunControl(Base):
             "(plan_decision IS NULL) = (plan_decided_at IS NULL)", name="plan_decided_together"
         ),
         CheckConstraint(
+            "(plan_decision IS NULL) = (plan_digest IS NULL)", name="plan_digest_together"
+        ),
+        CheckConstraint(
             "cancel_reason IS NULL OR cancel_requested_at IS NOT NULL", name="reason_needs_request"
         ),
     )
+
+
+# ---------------------------------------------------------------- events (P3-05a)
+
+
+class DbRunEvent(Base):
+    """`RunEventRecord`: the run's event log, append-only. Every field is a column. The primary
+    key is what makes `seq` a position in the run's log: two writers cannot both take one."""
+
+    __tablename__ = "run_events"
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True)
+    seq: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    at: Mapped[datetime]
+    kind: Mapped[str] = mapped_column(String)
+    data: Mapped[dict[str, Any]]
+
+    __table_args__ = (CheckConstraint("seq > 0", name="seq_positive"),)
 
 
 # ---------------------------------------------------------------- how §12 maps onto tables
@@ -567,6 +589,7 @@ TABLE_OF: dict[str, str] = {
     "EscalationReport": "escalation_reports",
     "Lease": "run_leases",
     "RunControl": "run_controls",
+    "RunEventRecord": "run_events",
 }
 
 #: Classes stored inside a parent's `doc` (the parent is the value).
@@ -598,6 +621,7 @@ __all__ = [
     "DbRoutingDecision",
     "DbRun",
     "DbRunControl",
+    "DbRunEvent",
     "DbTestResult",
     "DbToolCall",
     "Json",

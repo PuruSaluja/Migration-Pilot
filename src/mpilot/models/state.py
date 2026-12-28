@@ -78,7 +78,8 @@ class BudgetState(StateModel):
     """Everything the BudgetManager needs to continue exactly where it stopped."""
 
     spent: Spent = Field(default_factory=Spent)
-    active_seconds: NonNegFloat = 0.0  # wall clock excluding PAUSED_LIMIT time (NFR-2)
+    #: Wall clock, without time in PAUSED_LIMIT or waiting in AWAITING_APPROVAL (NFR-2).
+    active_seconds: NonNegFloat = 0.0
     attempts_by_step: dict[StepId, NonNegInt] = Field(default_factory=dict)
     attempts_total: NonNegInt = 0
     #: Guard charges of the role call still running (not yet reconciled into `spent`), so a

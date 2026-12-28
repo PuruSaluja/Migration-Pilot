@@ -10,7 +10,8 @@ import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
 
 from mpilot.models.migrate import (
     MIGRATIONS_DIR,
@@ -19,6 +20,7 @@ from mpilot.models.migrate import (
     downgrade,
     downgrade_connection,
     downgrade_sql,
+    enable_sqlite_fks,
     head_revision,
     upgrade,
     upgrade_connection,
@@ -43,10 +45,11 @@ def _tables(url: str) -> set[str]:
         engine.dispose()
 
 
-def test_there_is_exactly_one_head_and_it_is_the_initial_revision() -> None:
+def test_there_is_exactly_one_head_and_one_line_of_history() -> None:
     script = ScriptDirectory.from_config(alembic_config())
-    assert script.get_heads() == ["0001"]
-    assert head_revision() == "0001"
+    assert script.get_heads() == ["0002"]
+    assert head_revision() == "0002"
+    assert script.get_revision("0002").down_revision == "0001"
     assert script.get_revision("0001").down_revision is None
 
 
@@ -165,11 +168,11 @@ def test_the_upgrade_is_valid_postgres_sql_for_every_table() -> None:
     assert "TIMESTAMP WITH TIME ZONE" in sql
     assert "ck_llm_calls_opus_never_medium" in sql
     assert "INSERT INTO alembic_version" in sql
-    assert "'0001'" in sql
+    assert "'0002'" in sql
 
 
 def test_the_downgrade_drops_every_table_on_postgres() -> None:
-    sql = downgrade_sql(POSTGRES, "0001")
+    sql = downgrade_sql(POSTGRES, "0002")
     for table in TABLES:
         assert f"DROP TABLE {table}" in sql, table
     assert "DROP TABLE alembic_version" not in sql  # Alembic keeps its own table
@@ -180,9 +183,17 @@ def test_the_sqlite_script_and_the_postgres_script_create_the_same_tables() -> N
         line.split()[2]
         for dialect_sql in (upgrade_sql(POSTGRES), upgrade_sql("sqlite://"))
         for line in dialect_sql.splitlines()
-        if line.startswith("CREATE TABLE") and "alembic_version" not in line
+        if line.startswith("CREATE TABLE")
+        and "alembic_version" not in line
+        and "_alembic_tmp_" not in line  # SQLite's copy of a table it cannot alter
     }
     assert names == TABLES
+
+
+def test_the_downgrade_can_be_printed_for_sqlite_too() -> None:
+    sql = downgrade_sql("sqlite://", "0002")
+    for table in TABLES:
+        assert f"DROP TABLE {table}" in sql, table
 
 
 def test_postgres_sql_has_no_sqlite_isms() -> None:
@@ -190,6 +201,64 @@ def test_postgres_sql_has_no_sqlite_isms() -> None:
     assert "AUTOINCREMENT" not in sql
     assert "PRAGMA" not in sql
     assert "SERIAL" in sql or "GENERATED" in sql  # the `seq` columns auto-number
+
+
+# ---------------------------------------------------------------- 0002 (P3-05a)
+
+INSERT_RUN = (
+    "INSERT INTO runs (id, created_at, status, repo_url, config_hash, doc) "
+    "VALUES ('r1', '2026-11-20', 'PLANNED', 'u', 'c', '{}')"
+)
+
+
+def test_0002_keeps_cancel_requests_and_drops_decisions_that_name_no_plan(url: str) -> None:
+    upgrade(url, "0001")
+    engine = create_engine(url)
+    enable_sqlite_fks(engine)
+    with engine.begin() as conn:
+        conn.execute(text(INSERT_RUN))
+        conn.execute(
+            text(
+                "INSERT INTO run_controls VALUES "
+                "('r1', '2026-11-21', 'wrong branch', 'approve', 'fine', '2026-11-22')"
+            )
+        )
+    with engine.begin() as conn:
+        upgrade_connection(conn)
+        row = conn.execute(text("SELECT * FROM run_controls")).mappings().one()
+    assert dict(row) == {
+        "run_id": "r1",
+        "cancel_requested_at": "2026-11-21",
+        "cancel_reason": "wrong branch",
+        "plan_decision": None,
+        "plan_reason": None,
+        "plan_decided_at": None,
+        "plan_digest": None,
+    }
+    with pytest.raises(IntegrityError, match="plan_digest_together"), engine.begin() as conn:
+        conn.execute(text("UPDATE run_controls SET plan_decision='approve', plan_decided_at='x'"))
+    engine.dispose()
+
+
+def test_0002_downgrades_to_exactly_0001(url: str, tmp_path: Path) -> None:
+    def schema(at: str) -> set[tuple[str, str]]:
+        """Every table with its set of column and constraint lines."""
+        engine = create_engine(at)
+        with engine.connect() as conn:
+            rows = conn.execute(text("SELECT name, sql FROM sqlite_master WHERE type='table'"))
+            found = {
+                (name, line.strip().rstrip(","))
+                for name, sql in rows
+                for line in sql.splitlines()[1:]
+            }
+        engine.dispose()
+        return found
+
+    fresh = f"sqlite:///{tmp_path / 'fresh.db'}"
+    upgrade(fresh, "0001")
+    upgrade(url)
+    downgrade(url, "0001")
+    assert schema(url) == schema(fresh)
 
 
 #: SHA-256 of `0001_initial_schema.py`, frozen at the Phase 1 gate (P1-12d). Editing a
