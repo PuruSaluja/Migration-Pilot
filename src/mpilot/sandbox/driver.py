@@ -51,7 +51,12 @@ from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.types import LogConfig
 
 from mpilot.core import spawn
-from mpilot.core.errors import ExportIntegrityError, MpilotError, PathEscapeError
+from mpilot.core.errors import (
+    ExportIntegrityError,
+    MpilotError,
+    PathEscapeError,
+    SandboxDestroyedError,
+)
 from mpilot.core.types import NetworkMode, RunId
 from mpilot.models.artifacts import ExportManifest
 from mpilot.sandbox.base import (
@@ -321,6 +326,7 @@ class DockerSandbox:
         self._runtime = runtime
         self._warnings = list(warnings)
         self._destroyed = False
+        self._ending = False  # `destroy` was called: nothing new may start, even if it fails
         self._state = _State.IDLE
         self._active = 0  # commands in flight; frozen() refuses while any runs
         #: Work that outlives the call that started it (the kill of a cancelled exec, a thaw
@@ -381,8 +387,8 @@ class DockerSandbox:
         container is stopped and false from the first moment of thawing; the thaw runs as a
         shielded task, so a cancelled caller can neither leave the flag set nor stop it."""
         await self._drain_pending()
-        if self._destroyed:
-            raise RuntimeError("the sandbox was destroyed")
+        if self._ending:
+            raise SandboxDestroyedError("the sandbox was destroyed")
         if self._state is _State.BROKEN:
             raise RuntimeError(_BROKEN)
         if self._state is not _State.IDLE:
@@ -535,6 +541,14 @@ class DockerSandbox:
             raise _ScriptFailedError(f"exit code {info['ExitCode']}")
         return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else ""
 
+    def _host_view(self, *, frozen_only: bool = False) -> HostWorkspace:
+        """The workspace for an export, which may read (and so write) at most the disk limit."""
+        return HostWorkspace(
+            self._workspace,
+            sandbox=self if frozen_only else None,
+            max_tree_bytes=self.disk_limit_bytes,
+        )
+
     async def export_workspace(self, dest: Path) -> ExportManifest:
         """Copy the workspace, `.git` included, to `dest` and return the hash manifest (FR-21).
 
@@ -544,12 +558,12 @@ class DockerSandbox:
         so it is read without a freeze: that is how the workspace of a sandbox that could not
         be resumed (BROKEN) is saved, by destroying it first."""
         if self._destroyed:
-            return await asyncio.to_thread(HostWorkspace(self._workspace).export_to, dest)
+            return await asyncio.to_thread(self._host_view().export_to, dest)
         if self._state is _State.BROKEN:
             raise RuntimeError(f"{_BROKEN}; to save its workspace, destroy it and export after")
         async with self.frozen():
             work = self._background(
-                asyncio.to_thread(HostWorkspace(self._workspace, sandbox=self).export_to, dest)
+                asyncio.to_thread(self._host_view(frozen_only=True).export_to, dest)
             )
             try:
                 return await asyncio.shield(work)
@@ -567,8 +581,8 @@ class DockerSandbox:
         cwd: str = "/workspace",
         env: Mapping[str, str] | None = None,
     ) -> ExecResult:
-        if self._destroyed:
-            raise RuntimeError("the sandbox was destroyed")
+        if self._ending:
+            raise SandboxDestroyedError("the sandbox was destroyed")
         if network is NetworkMode.REGISTRY and (self._egress is None or self._make_install is None):
             raise RuntimeError(
                 "REGISTRY commands need an egress proxy: create the driver with "
@@ -663,8 +677,10 @@ class DockerSandbox:
     async def _run_network(self) -> str:
         """The run's internal network, created on first use. The attribute is set inside this
         task, so `destroy` finds the network even if the caller was cancelled meanwhile."""
-        if self._destroyed or self._state is _State.BROKEN:
-            raise RuntimeError("the sandbox was destroyed (or is broken): no new run network")
+        if self._ending:
+            raise SandboxDestroyedError("the sandbox was destroyed: no new run network")
+        if self._state is _State.BROKEN:
+            raise RuntimeError(_BROKEN)
         if self._network is None:
             self._network = await asyncio.to_thread(
                 create_internal_network, self._client, self._run_id
@@ -709,8 +725,8 @@ class DockerSandbox:
             raise RuntimeError(f"cleaning up after an install failed: {detail}") from errors[0]
 
     def _require_exec_allowed(self) -> None:
-        if self._destroyed:
-            raise RuntimeError("the sandbox was destroyed")
+        if self._ending:
+            raise SandboxDestroyedError("the sandbox was destroyed")
         if self._state is _State.BROKEN:
             raise RuntimeError(_BROKEN)
         if self._state is not _State.IDLE:
@@ -960,6 +976,7 @@ class DockerSandbox:
     async def destroy(self) -> None:
         if self._destroyed:
             return
+        self._ending = True
         # Off FROZEN first: forced removal may unpause the container on its way out, and
         # `is_frozen` must never be true while a container process can run.
         self._state = _State.BROKEN
@@ -1108,7 +1125,23 @@ class DockerDriver:
     # -- create
 
     async def create(self, spec: SandboxSpec) -> Sandbox:
-        return await asyncio.to_thread(self._create, spec)
+        return await self._made(asyncio.to_thread(self._create, spec))
+
+    async def _made(
+        self, making: Awaitable[DockerSandbox], *, undo: Callable[[], None] | None = None
+    ) -> DockerSandbox:
+        """The sandbox a thread is making. A cancelled caller never gets the handle, and the
+        thread cannot be stopped, so it is waited for, its sandbox destroyed and `undo` run."""
+        task = asyncio.ensure_future(making)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await _finished(task)
+            if not task.cancelled() and task.exception() is None:
+                await _finished(asyncio.ensure_future(task.result().destroy()))
+                if undo is not None:
+                    await _finished(asyncio.ensure_future(asyncio.to_thread(undo)))
+            raise
 
     def _preflight(self, spec: SandboxSpec) -> None:
         """What can be refused before touching the workspace: the env and the image."""
@@ -1274,6 +1307,7 @@ class DockerDriver:
                 user=f"{self._uid}:{self._gid}",
                 working_dir="/workspace",
                 environment=environment,
+                use_config_proxy=False,  # never the host's ~/.docker proxies (NFR-6)
                 read_only=True,
                 cap_drop=["ALL"],
                 security_opt=["no-new-privileges"],
@@ -1307,7 +1341,10 @@ class DockerDriver:
     async def restore(
         self, spec: SandboxSpec, manifest: ExportManifest, *, expected_digest: str
     ) -> Sandbox:
-        return await asyncio.to_thread(self._restore, spec, manifest, expected_digest)
+        return await self._made(
+            asyncio.to_thread(self._restore, spec, manifest, expected_digest),
+            undo=lambda: HostWorkspace(spec.workspace_host_path).clear(),
+        )
 
     def _restore(
         self, spec: SandboxSpec, manifest: ExportManifest, expected_digest: str
@@ -1334,7 +1371,7 @@ class DockerDriver:
                 raise ValueError(f"workspace path is a symlink: {path}")
             if not stat.S_ISDIR(mode):
                 raise NotADirectoryError(f"workspace path is not a directory: {path}")
-        workspace = HostWorkspace(path)
+        workspace = HostWorkspace(path, max_tree_bytes=spec.limits.disk_gb * GIB)
         workspace.restore_from(manifest, expected_digest)  # empties it again if it fails
         try:
             return self._create(spec)

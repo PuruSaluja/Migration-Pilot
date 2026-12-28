@@ -115,6 +115,47 @@ def test_a_runtime_called_runsc_that_is_not_gvisor_fails(
     assert {st.WORK_GVISOR, st.INSTALL_GVISOR} <= failed(results)
 
 
+class _Undropped:
+    """`client.containers` that forgets `cap_drop`."""
+
+    def __init__(self, real: Any) -> None:
+        self._real = real
+
+    def create(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs.pop("cap_drop", None)
+        return self._real.create(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def test_capabilities_that_are_not_dropped_fail(
+    client: docker.DockerClient, refs: dict[str, str]
+) -> None:
+    """The process is not root, so its effective set is empty all the same."""
+    results = run(_NetworkedClient(client, _Undropped), refs)  # type: ignore[arg-type]
+    assert st.WORK_HARDENED in failed(results)
+    assert "CapBnd" in results[st.WORK_HARDENED].detail
+
+
+def test_an_install_that_never_ran_is_not_a_refused_one(
+    client: docker.DockerClient, refs: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both installs failing at once used to count as "the queued install was refused"."""
+    real = driver_module.DockerSandbox.exec
+
+    async def broken(self: Any, argv: list[str], **options: Any) -> Any:
+        if argv in (["sleep", "30"], ["true"]):
+            raise RuntimeError("no allowlisted host resolved: fault injected")
+        return await real(self, argv, **options)
+
+    monkeypatch.setattr(driver_module.DockerSandbox, "exec", broken)
+    results = run(client, refs)
+    assert failed(results) == {st.TEARDOWN}
+    assert "no install was seen running" in results[st.TEARDOWN].detail
+    assert "not refused" in results[st.TEARDOWN].detail
+
+
 class _Networked:
     """`client.containers` that gives every container asked for with no network a network."""
 
@@ -132,9 +173,9 @@ class _Networked:
 
 
 class _NetworkedClient:
-    def __init__(self, real: docker.DockerClient) -> None:
+    def __init__(self, real: docker.DockerClient, containers: Any = None) -> None:
         self._real = real
-        self.containers = _Networked(real.containers)
+        self.containers = (containers or _Networked)(real.containers)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
@@ -228,7 +269,7 @@ def test_an_install_that_runs_after_destroy_fails(
     monkeypatch.setattr(driver_module.DockerSandbox, "exec", lets_it_run)
     results = run(client, refs)
     assert failed(results) == {st.TEARDOWN}
-    assert "still ran" in results[st.TEARDOWN].detail
+    assert "not refused" in results[st.TEARDOWN].detail
 
 
 def test_a_destroy_that_raises_fails(

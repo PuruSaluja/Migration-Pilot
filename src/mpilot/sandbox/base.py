@@ -293,7 +293,9 @@ class Workspace(Protocol):
     def walk_tree(self, rules: ArtifactRules) -> TreeSnapshot:
         """The whole tree as path -> (mode, sha256), `.git` ignored, links recorded as links
         and never followed (§9.5 Diff). Untracked paths matched by `rules` are left out;
-        tracked ones never are."""
+        tracked ones never are. Files longer in total than the workspace's cap (sparse ones
+        at full length) raise PathEscapeError before they are read. Reads the whole tree: call
+        it off the event loop (`verify/sandbox_io.walk`)."""
         ...
 
     def replace_tree(self, files: Mapping[str, FileBlob]) -> TreeSnapshot:

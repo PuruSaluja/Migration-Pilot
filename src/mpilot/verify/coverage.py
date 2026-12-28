@@ -23,12 +23,11 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Final
 
-from mpilot.core.errors import PathEscapeError
 from mpilot.detect.env import EnvDetection
 from mpilot.detect.node import NodeDetection
 from mpilot.detect.python import VENV_PYTHON, PythonDetection
 from mpilot.sandbox.base import Sandbox, Workspace
-from mpilot.verify.sandbox_io import free_name, sh, take
+from mpilot.verify.sandbox_io import UnreadableError, free_name, sh, take
 
 COVERAGE_FILE: Final = "mpilot-coverage.json"
 COVERAGE_DIR: Final = "mpilot-coverage"
@@ -125,18 +124,19 @@ def _number(value: Any) -> float | None:
 
 def _percent(text: str, folder: str | None) -> float | None:
     """The line coverage in a coverage.py JSON report, or in a `json-summary` one (`folder`
-    set), or None when the report measured nothing or cannot be read."""
+    set), or None when the report measured nothing or cannot be read. coverage.py's own
+    `percent_covered` mixes branches in when the repository measures them, so it is not used."""
     try:
         data = json.loads(text)
         if folder is None:
             totals = data["totals"]
-            percent, measured = totals["percent_covered"], totals["num_statements"]
+            covered, count = _number(totals["covered_lines"]), _number(totals["num_statements"])
+            value = 100 * covered / count if covered is not None and count else None
         else:
             lines = data["total"]["lines"]
-            percent, measured = lines["pct"], lines["total"]
-    except (ValueError, KeyError, TypeError, RecursionError):
+            value, count = _number(lines["pct"]), _number(lines["total"])
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
         return None
-    value, count = _number(percent), _number(measured)
     if value is None or count is None or count <= 0:
         return None
     if not math.isfinite(value) or not 0 <= value <= 100:
@@ -148,7 +148,7 @@ async def _clean(sb: Sandbox, plan: _Plan, paths: frozenset[str]) -> None:
     if plan.folder is not None:
         await sh(sb, f"rm -rf {plan.folder}")
     else:
-        await sh(sb, f"rm -f {plan.report}")
+        await sh(sb, f"rm -rf {plan.report}")
     for name in plan.litter:
         if name not in paths and not any(p.startswith(name + "/") for p in paths):
             await sh(sb, f"rm -rf {name}")
@@ -171,7 +171,7 @@ async def measure_coverage(
         result = await sh(sb, plan.command, env=dict(_ENV))
         try:
             text = await take(sb, ws, plan.report, _MAX_REPORT_BYTES)
-        except PathEscapeError as exc:
+        except UnreadableError as exc:
             return Coverage(None, f"the coverage report cannot be read: {exc}")
         finally:
             await _clean(sb, plan, paths)

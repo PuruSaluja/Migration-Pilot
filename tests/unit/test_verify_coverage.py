@@ -35,8 +35,15 @@ from mpilot.verify.sandbox_io import free_name
 PY = ".venv/bin/python"
 
 
-def pytest_json(percent: float, statements: int = 10) -> str:
-    return json.dumps({"totals": {"percent_covered": percent, "num_statements": statements}})
+def pytest_json(percent: float, statements: int = 1000) -> str:
+    """coverage.py's report. Its own `percent_covered` includes branches, so it is wrong here on
+    purpose: only the lines may count."""
+    totals = {
+        "covered_lines": percent * statements / 100,
+        "num_statements": statements,
+        "percent_covered": 1.5,
+    }
+    return json.dumps({"totals": totals})
 
 
 def summary_json(pct: Any, total: int = 10) -> str:
@@ -149,8 +156,11 @@ def test_a_run_that_fails_a_threshold_still_counts() -> None:
         pytest_json(0.0, statements=0),
         pytest_json(float("nan")),
         pytest_json(101.0),
-        json.dumps({"totals": {"percent_covered": "80", "num_statements": 4}}),
-        json.dumps({"totals": {"percent_covered": True, "num_statements": 4}}),
+        json.dumps({"totals": {"covered_lines": "80", "num_statements": 100}}),
+        json.dumps({"totals": {"covered_lines": True, "num_statements": 4}}),
+        # a number no float holds, and nesting no parser follows
+        '{"totals": {"covered_lines": ' + "9" * 400 + ', "num_statements": 1}}',
+        "[" * 100_000,
     ],
 )
 def test_an_unusable_report_is_not_a_measurement(report: str) -> None:

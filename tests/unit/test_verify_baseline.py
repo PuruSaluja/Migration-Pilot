@@ -365,7 +365,8 @@ def test_a_report_the_run_did_not_write_is_never_read() -> None:
     tree, env = detection(files)
     box = sandbox_for(files, {"--junitxml": lambda _: done(1, "crash")})
     box.write("mpilot-junit.xml", junit_xml(("test_x",)))
-    b = asyncio.run(run_baseline(box, box.ws, env, tree, run_id=RUN, runs=1))
+    b = asyncio.run(run_baseline(box, box.ws, env, tree, run_id=RUN))
+    assert b.runs[0].passed == 0
     assert [p.kind for p in b.problems] == [BaselineStop.NO_RESULTS]
 
 

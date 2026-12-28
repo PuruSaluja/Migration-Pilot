@@ -64,6 +64,9 @@ _Descend = Callable[[str], bool]
 
 #: Deepest path (in components) any tree operation handles; deeper trees are refused.
 MAX_DEPTH = 256
+#: Bytes of files one walk or export reads at most, unless the workspace is given another cap:
+#: the default disk limit (§9.3), applied to file lengths, which a sparse file makes huge.
+MAX_TREE_BYTES: Final = 20 * 1024**3
 _CHUNK: Final = 1 << 20
 _LINK: Final[GitMode] = "120000"
 
@@ -253,9 +256,29 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[os.write(fd, view) :]
 
 
-def _hash_fd(fd: int) -> str:
+class _ReadBudget:
+    """The file bytes one walk or export may still read (§9.5: reads are size-capped).
+
+    The disk meter counts allocated blocks, so a sparse file can be terabytes long and cost
+    nothing: what bounds a read is the length. A file longer than what is left is refused
+    before it is read; the bytes really read are counted too, in case it grew."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = self._left = limit
+
+    def admit(self, size: int, path: str) -> None:
+        if size > self._left:
+            raise PathEscapeError(f"{path!r} takes the tree over {self._limit} bytes of files")
+
+    def spend(self, size: int, path: str) -> None:
+        self.admit(size, path)
+        self._left -= size
+
+
+def _hash_fd(fd: int, budget: _ReadBudget, path: str) -> str:
     digest = hashlib.sha256()
     while chunk := os.read(fd, _CHUNK):
+        budget.spend(len(chunk), path)
         digest.update(chunk)
     return digest.hexdigest()
 
@@ -384,9 +407,16 @@ class HostWorkspace:
     NotADirectoryError, PermissionError). RuntimeError while the sandbox is not frozen.
     """
 
-    def __init__(self, root: Path, *, sandbox: Sandbox | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        sandbox: Sandbox | None = None,
+        max_tree_bytes: int = MAX_TREE_BYTES,
+    ) -> None:
         if not root.is_absolute():
             raise ValueError(f"workspace root must be an absolute path: {root}")
+        self._max_tree_bytes = max_tree_bytes
         _load_openat2()
         self._root = root
         self._sandbox = sandbox
@@ -628,6 +658,7 @@ class HostWorkspace:
         self._require_frozen()
         exclusions = _Exclusions(rules)
         entries: dict[str, TreeEntry] = {}
+        budget = _ReadBudget(self._max_tree_bytes)
         with (
             _contained("."),
             _closing(self._open_root()) as root,
@@ -638,10 +669,12 @@ class HostWorkspace:
                 if stat.S_ISDIR(st.st_mode) or not exclusions.included(path):
                     continue
                 _check_walked(path)
-                entries[path] = self._tree_entry(dirfd, name, path, st)
+                entries[path] = self._tree_entry(dirfd, name, path, st, budget)
         return TreeSnapshot(entries=entries)
 
-    def _tree_entry(self, dirfd: int, name: str, path: str, st: os.stat_result) -> TreeEntry:
+    def _tree_entry(
+        self, dirfd: int, name: str, path: str, st: os.stat_result, budget: _ReadBudget
+    ) -> TreeEntry:
         if stat.S_ISLNK(st.st_mode):
             target = os.readlink(os.fsencode(name), dir_fd=dirfd)
             return TreeEntry(mode=_LINK, sha256=hashlib.sha256(target).hexdigest())
@@ -650,7 +683,8 @@ class HostWorkspace:
             raise PathEscapeError(f"{path!r} {reason}")
         fd, opened = self._open_regular(dirfd, name, path, os.O_RDONLY)
         with _closing(fd):
-            return TreeEntry(mode=_git_mode(opened), sha256=_hash_fd(fd))
+            budget.admit(opened.st_size, path)
+            return TreeEntry(mode=_git_mode(opened), sha256=_hash_fd(fd, budget, path))
 
     def iter_paths(self) -> Iterable[str]:
         """Every non-directory path (files, links, special files), sorted, `.git` excluded,
@@ -818,9 +852,11 @@ class HostWorkspace:
         Every read is contained like any other host access: links are copied as links and never
         followed, and a FIFO, socket, device, setuid/setgid file, non-UTF-8 or backslash name,
         or a tree deeper than MAX_DEPTH is refused (PathEscapeError), as is an unreadable
-        directory (PermissionError). Contents are hashed as they are copied, so the manifest
-        describes exactly the bytes in `dest`. Empty directories are kept; modes are reduced to
-        the exec bit as git does; modification times are kept for files. `dest` must be absent
+        directory (PermissionError), and files longer than `max_tree_bytes` in total (sparse
+        ones count at full length, as the copy would hold them). Contents are hashed as they
+        are copied, so the manifest describes exactly the bytes in `dest`. Empty directories
+        are kept; modes are reduced to the exec bit as git does; modification times are kept
+        for files. `dest` must be absent
         or empty, outside the workspace, and not a symlink. If anything fails, what was copied
         is removed again, so a partial export never looks complete."""
         self._require_frozen()
@@ -833,7 +869,7 @@ class HostWorkspace:
                 _closing(_openat2(root, ".", _O_LIST_DIR)) as src,
                 _closing(_open_dest(dest)) as dst,
             ):
-                self._copy_dir(src, dst, "", 1, entries)
+                self._copy_dir(src, dst, "", 1, entries, _ReadBudget(self._max_tree_bytes))
         except BaseException:
             self._wipe(dest)
             raise
@@ -872,7 +908,7 @@ class HostWorkspace:
                 _closing(_openat2(src_path, ".", _O_LIST_DIR)) as src,
                 _closing(_openat2(root, ".", _O_LIST_DIR)) as dst,
             ):
-                self._copy_dir(src, dst, "", 1, entries)
+                self._copy_dir(src, dst, "", 1, entries, _ReadBudget(self._max_tree_bytes))
             actual = ExportManifest(export_dir=str(source), entries=entries).digest()
             if actual != expected_digest:
                 raise ExportIntegrityError(
@@ -899,7 +935,13 @@ class HostWorkspace:
             self._prune(top, "", 1, {}, set(), set(), keep_git=False)
 
     def _copy_dir(
-        self, src: int, dst: int, prefix: str, level: int, entries: dict[str, TreeEntry]
+        self,
+        src: int,
+        dst: int,
+        prefix: str,
+        level: int,
+        entries: dict[str, TreeEntry],
+        budget: _ReadBudget,
     ) -> None:
         """Copy the directory `src` into the (writable, host-owned) directory `dst`, recording
         each file and link in `entries`. `src` is read only through `openat2`."""
@@ -916,7 +958,7 @@ class HostWorkspace:
                     _closing(self._open_listing(src, name)) as child_src,
                     _closing(_open_child_directory(dst, name)) as child_dst,
                 ):
-                    self._copy_dir(child_src, child_dst, path + "/", level + 1, entries)
+                    self._copy_dir(child_src, child_dst, path + "/", level + 1, entries, budget)
             elif stat.S_ISLNK(st.st_mode):
                 target = os.readlink(os.fsencode(name), dir_fd=src)
                 if not _same_inode(st, os.stat(name, dir_fd=src, follow_symlinks=False)):
@@ -924,11 +966,14 @@ class HostWorkspace:
                 os.symlink(target, os.fsencode(name), dir_fd=dst)
                 entries[path] = TreeEntry(mode=_LINK, sha256=hashlib.sha256(target).hexdigest())
             else:
-                entries[path] = self._copy_file(src, dst, name, path)
+                entries[path] = self._copy_file(src, dst, name, path, budget)
 
-    def _copy_file(self, src: int, dst: int, name: str, path: str) -> TreeEntry:
+    def _copy_file(
+        self, src: int, dst: int, name: str, path: str, budget: _ReadBudget
+    ) -> TreeEntry:
         fd, opened = self._open_regular(src, name, path, os.O_RDONLY)
         with _closing(fd):
+            budget.admit(opened.st_size, path)
             out = os.open(
                 name,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -938,6 +983,7 @@ class HostWorkspace:
             digest = hashlib.sha256()
             with _closing(out):
                 while chunk := os.read(fd, _CHUNK):
+                    budget.spend(len(chunk), path)
                     digest.update(chunk)
                     _write_all(out, chunk)
                 mode = _git_mode(opened)

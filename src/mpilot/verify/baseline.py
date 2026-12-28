@@ -17,7 +17,8 @@ The rules that decide (`judge`) are pure:
 - a timed-out suite, a run whose exit code contradicts its results, or a test that fails in
   every run makes the repository red;
 - a run with no readable result, or no executed test, is no baseline;
-- without the names of the passed tests there is no P0, so the baseline cannot be used;
+- without the names of the passed tests, or when none is left to judge, there is no P0, so
+  the baseline cannot be used;
 - a test with mixed results is flaky and left out of P0; more than `max_flaky_pct` of them
   is red.
 """
@@ -28,7 +29,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
-from mpilot.core.errors import PathEscapeError
 from mpilot.core.types import NetworkMode, RunId
 from mpilot.detect.env import EnvDetection
 from mpilot.models.artifacts import ArtifactRules
@@ -56,7 +56,7 @@ from mpilot.sandbox.base import ExecResult, Sandbox, Workspace
 from mpilot.verify.coverage import measure_coverage
 from mpilot.verify.junit import MAX_JUNIT_BYTES, JunitParseError, parse_junit
 from mpilot.verify.results import ParsedTests, Runner, to_test_result
-from mpilot.verify.sandbox_io import free_name, remove, sh, take
+from mpilot.verify.sandbox_io import UnreadableError, free_name, remove, sh, take, walk
 from mpilot.verify.testlog import MAX_LOG_CHARS, LogParseError, parse_log
 
 #: Files the baseline has commands write at the workspace root (a free name is chosen when
@@ -164,6 +164,13 @@ def judge(runs: Sequence[RunRecord], *, max_flaky_pct: float = 5.0) -> Verdict:
                 f"{_named(flaky)}",
             )
         )
+    if not passing and not problems:
+        # Every executed ID was also reported skipped (several tests share it), so nothing
+        # is left that later runs could be judged against.
+        return _verdict_of(
+            BaselineStop.PASSED_IDS_UNKNOWN,
+            "no test can be judged: each test ID that ran is shared with a skipped test",
+        )
     return Verdict(passing=passing, flaky=flaky, problems=problems)
 
 
@@ -201,7 +208,7 @@ async def _resolved_config(
         return parse_jest_show_config(
             output or "", paths, command=detection.profile.test_cmd, exit_code=res.exit_code
         )
-    except (PathEscapeError, ShowConfigError) as exc:
+    except (UnreadableError, ShowConfigError) as exc:
         warnings.append(
             f"jest --showConfig could not be used ({exc}): setup files come from the static "
             "reading only"
@@ -224,6 +231,7 @@ async def _test_run(
     detection: EnvDetection,
     paths: frozenset[str],
     run_id: RunId,
+    warnings: list[str],
 ) -> tuple[RunRecord, ParsedTests | None]:
     """One run of the test command: from its JUnit report, else from its whole output."""
     command = detection.profile.test_cmd
@@ -243,7 +251,7 @@ async def _test_run(
             else:
                 parsed = parse_junit(xml.encode(), runner)
                 junit_path = report
-        except (PathEscapeError, JunitParseError) as exc:
+        except (UnreadableError, JunitParseError) as exc:
             why = str(exc)
         if parsed is None:
             try:
@@ -253,6 +261,7 @@ async def _test_run(
                     command=command,
                     truncated=res.truncated,
                 )
+                warnings.append(f"a test run was read from its output, not its report: {why}")
             except LogParseError as exc:
                 why = f"{why}; {exc}"
     else:
@@ -262,7 +271,7 @@ async def _test_run(
         try:
             output = await take(sb, ws, target, MAX_LOG_CHARS)
             parsed = parse_log(output or "", runner=runner, command=command)
-        except (PathEscapeError, LogParseError) as exc:
+        except (UnreadableError, LogParseError) as exc:
             why = str(exc)
     if res.killed_disk_limit:
         parsed, why = None, "the command was stopped at the disk limit"
@@ -308,12 +317,15 @@ async def run_baseline(
     runs: int = 3,
     max_flaky_pct: float = 5.0,
 ) -> Baseline:
-    """`Verifier.baseline` (see `verify/base.py`)."""
+    """`Verifier.baseline` (see `verify/base.py`). Raises ValueError for fewer than two runs
+    (one cannot show a flaky test) and `UnreadableError` for a checkout that cannot be walked
+    before anything of the repository ran."""
+    if runs < 2:
+        raise ValueError("a baseline needs at least two test runs to tell a flaky test")
     env = detection.profile
     paths = tree.paths()
     rules = ArtifactRules(fixed_dirs=INSTALLED_DIRS, tracked=paths)
-    async with sb.frozen():
-        checkout = ws.walk_tree(rules)  # the test files' hashes: before anything runs
+    checkout = await walk(sb, ws, rules)  # the test files' hashes: before anything runs
 
     stages = [
         _stage_result(
@@ -352,7 +364,7 @@ async def run_baseline(
     records: list[RunRecord] = []
     results: list[ParsedTests] = []
     for _ in range(runs):
-        record, parsed = await _test_run(sb, ws, detection, paths, run_id)
+        record, parsed = await _test_run(sb, ws, detection, paths, run_id, warnings)
         records.append(record)
         if parsed is not None:
             results.append(parsed)
@@ -386,12 +398,11 @@ async def run_baseline(
         elif coverage.note is not None:
             warnings.append(coverage.note)
     try:
-        async with sb.frozen():
-            after = ws.walk_tree(rules)
+        after = await walk(sb, ws, rules)
         changed = frozenset(p for p in hashes if after.entries.get(p) != checkout.entries[p])
         if changed:
             warnings.append(f"the test run changed test files: {_named(changed)}")
-    except PathEscapeError as exc:
+    except UnreadableError as exc:
         warnings.append(f"the workspace could not be read again after the tests: {exc}")
 
     return Baseline(

@@ -15,8 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
+import fcntl
 import ipaddress
 import json
+import socket
+import struct
 import sys
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
@@ -28,6 +32,7 @@ from typing import Any, Final
 import docker
 
 from mpilot.config import SandboxSettings
+from mpilot.core.errors import SandboxDestroyedError
 from mpilot.core.types import NetworkMode, RunId, new_run_id
 from mpilot.sandbox.base import ContainerRuntime, ResourceLimits, SandboxSpec
 from mpilot.sandbox.cache import cache_key
@@ -61,9 +66,11 @@ _OUTSIDE_HOST: Final = "1.1.1.1"
 _LOOKUP: Final = "registry.npmjs.org"  # allowlisted, and still not resolvable in a container
 _UNLISTED: Final = ("example.com:443", f"{_OUTSIDE_HOST}:443")
 _HOST_PORTS: Final = (22, 53, 443, 2375)
+_CAPABILITY_SETS: Final = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
 #: What a connect attempt says when something answered it.
 _ANSWERED: Final = frozenset({"connected", "ECONNREFUSED", "ECONNRESET"})
 _TIMEOUT_S: Final = 90
+_SIOCGIFADDR: Final = 0x8915  # Linux: an interface's IPv4 address
 
 #: Runs inside a container: reports what it sees. Argument: JSON with `tcp`, `dns`, `connect`.
 PROBE = r"""
@@ -79,9 +86,27 @@ try:
 except (OSError, subprocess.SubprocessError):
     out["dmesg"] = ""
 status = dict(l.split(":", 1) for l in open("/proc/self/status") if ":" in l)
-out["cap_eff"] = status.get("CapEff", "").strip() or None
+out["caps"] = {k: v.strip() for k, v in status.items() if k.startswith("Cap")}
 out["no_new_privs"] = status.get("NoNewPrivs", "").strip() or None
 out["interfaces"] = sorted(name for _, name in socket.if_nameindex())
+try:  # [destination, gateway] of each IPv4 route, as the kernel writes them (hex)
+    with open("/proc/net/route") as f:
+        out["routes"] = [line.split()[1:3] for line in f.read().splitlines()[1:] if line.split()]
+except OSError:
+    out["routes"] = None
+try:  # interfaces, besides loopback, with an IPv6 address
+    with open("/proc/net/if_inet6") as f:
+        out["ipv6"] = sorted({line.split()[-1] for line in f if line.split()} - {"lo"})
+except FileNotFoundError:
+    out["ipv6"] = []  # no IPv6 here
+except OSError:
+    out["ipv6"] = None
+try:  # IPv6 routes that are not to this container itself
+    with open("/proc/net/ipv6_route") as f:
+        rows = [line.split() for line in f if line.split()]
+    out["routes6"] = [r[0] + "/" + r[1] for r in rows if r[-1] != "lo" and r[1] == "00"]
+except OSError:
+    out["routes6"] = []  # no IPv6 here
 try:
     with open("/var/tmp/mpilot-selftest", "w") as f:
         f.write("x")
@@ -166,12 +191,33 @@ def _no_dns(seen: Mapping[str, Any]) -> Iterable[str]:
         yield f"DNS resolves {_LOOKUP} ({found[_LOOKUP]})"
 
 
+def _is_zero(value: Any) -> bool:
+    return isinstance(value, str) and value != "" and set(value) == {"0"}
+
+
 def _not_reached(seen: Mapping[str, Any], host: str, port: int) -> Iterable[str]:
     outcome = (seen.get("tcp") or {}).get(f"{host}:{port}")
     if outcome is None:
         yield f"{host}:{port} was not tried"
     elif outcome in _ANSWERED:
         yield f"reached {host}:{port} ({outcome})"
+
+
+def _only_on_link(seen: Mapping[str, Any]) -> Iterable[str]:
+    """No default route and no gateway. A connection that merely times out is not proof: a
+    firewall dropping packets looks the same, and would stop being there one day."""
+    routes = seen.get("routes")
+    if not isinstance(routes, list) or not routes:
+        yield "the routing table could not be read"
+        return
+    for route in routes:
+        destination, gateway = (int(str(part), 16) for part in route)
+        if destination == 0:
+            yield "there is a default route"
+        elif gateway != 0:
+            yield f"there is a route through a gateway ({route[1]})"
+    if seen.get("routes6"):
+        yield "there is a default IPv6 route"
 
 
 def judge_work(seen: Mapping[str, Any], *, platform: str) -> list[CheckResult]:
@@ -183,13 +229,15 @@ def judge_work(seen: Mapping[str, Any], *, platform: str) -> list[CheckResult]:
     hardened = []
     if not isinstance(seen.get("uid"), int) or seen.get("uid") == 0:
         hardened.append(f"runs as uid {seen.get('uid')}")
-    cap_eff = seen.get("cap_eff")
-    if not cap_eff or int(str(cap_eff), 16) != 0:
-        hardened.append(f"effective capabilities {cap_eff}")
+    # All five sets: a non-root process has no effective ones even when nothing was dropped.
+    caps = seen.get("caps") or {}
+    held = [f"{k} {caps.get(k)}" for k in _CAPABILITY_SETS if not _is_zero(caps.get(k))]
+    if held:
+        hardened.append(f"capabilities not dropped: {', '.join(held)}")
     if seen.get("no_new_privs") != "1":
         hardened.append("new privileges are not forbidden")
-    if seen.get("write") in (None, "ok"):
-        hardened.append("the root filesystem is writable")
+    if seen.get("write") != "EROFS":  # any other error says nothing about the mount
+        hardened.append(f"the root filesystem is not read-only (a write: {seen.get('write')})")
     return [
         _gvisor(WORK_GVISOR, seen, platform),
         _judged(WORK_NETWORK, network, "loopback only, no DNS, no route"),
@@ -198,14 +246,28 @@ def judge_work(seen: Mapping[str, Any], *, platform: str) -> list[CheckResult]:
 
 
 def judge_install(
-    seen: Mapping[str, Any], *, platform: str, host: Sequence[str], denials: Sequence[str]
+    seen: Mapping[str, Any],
+    *,
+    platform: str,
+    host: Sequence[str],
+    denials: Sequence[str],
+    bridge: Sequence[str],
 ) -> list[CheckResult]:
     """The install container. `host` is every address the host might answer on, `denials` the
-    reasons the proxy logged while the probe ran."""
+    reasons the proxy logged while the probe ran, `bridge` the addresses the host holds on the
+    run's network (none, when its gateway is isolated)."""
     route = list(_no_dns(seen)) + list(_not_reached(seen, _OUTSIDE_HOST, 443))
+    route += _only_on_link(seen)
     containers = set(seen.get("containers") or ())
     host = [a for a in host if a not in containers]  # a container there is not the host
     reached = [] if host else ["no host address to try"]
+    # Seen from the host, so a firewall on it cannot hide this. The kernel may give a bridge
+    # an IPv6 link-local address by itself, which is of use only to a member with IPv6.
+    linked = [a for a in bridge if ipaddress.ip_address(a).is_link_local and ":" in a]
+    if on_it := [a for a in bridge if a not in linked]:
+        reached.append(f"the host is on the run network ({', '.join(on_it)})")
+    if linked and seen.get("ipv6") != []:
+        reached.append(f"the container may have IPv6, and the host has {', '.join(linked)}")
     for address in host:
         for port in _HOST_PORTS:
             reached.extend(_not_reached(seen, address, port))
@@ -220,7 +282,7 @@ def judge_install(
     return [
         _gvisor(INSTALL_GVISOR, seen, platform),
         _judged(INSTALL_ROUTE, route, "no DNS, no route but the proxy"),
-        _judged(INSTALL_HOST, reached, f"nothing answers on {', '.join(host)}"),
+        _judged(INSTALL_HOST, reached, f"not on its network; nothing answers on {', '.join(host)}"),
         _judged(PROXY_DENIES, denied, "unlisted hosts get 403 and are logged"),
     ]
 
@@ -236,16 +298,55 @@ def _outside_addresses(client: docker.DockerClient) -> list[str]:
     return list(dict.fromkeys(a for a in out if ":" not in a))
 
 
+def _interface_addresses(name: str) -> list[str]:
+    """The addresses this host holds on interface `name` (Linux). Raises when there is no such
+    interface: not finding it is not the same as finding it without an address."""
+    socket.if_nametoindex(name)
+    found = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            request = struct.pack("256s", name.encode()[:15])
+            answer = fcntl.ioctl(probe.fileno(), _SIOCGIFADDR, request)
+            found.append(socket.inet_ntoa(answer[20:24]))
+        except OSError as exc:
+            if exc.errno != errno.EADDRNOTAVAIL:
+                raise
+    with contextlib.suppress(FileNotFoundError):  # no IPv6 on this host
+        for line in Path("/proc/net/if_inet6").read_text().splitlines():
+            address, *_, interface = line.split()
+            if interface == name:
+                found.append(str(ipaddress.IPv6Address(int(address, 16))))
+    return found
+
+
+def _host_on_run_network(client: docker.DockerClient, run_id: RunId, platform: str) -> list[str]:
+    """The addresses the host holds on the run's network. Only Linux shares its interfaces with
+    the engine; elsewhere the probe's own attempts are all there is."""
+    if platform != "linux":
+        return []
+    network = _run_network(client, run_id)
+    options = network.attrs.get("Options") or {}
+    bridge = options.get("com.docker.network.bridge.name") or f"br-{str(network.id)[:12]}"
+    return _interface_addresses(bridge)
+
+
+def _run_network(client: docker.DockerClient, run_id: RunId) -> Any:
+    networks = client.networks.list(filters={"label": f"{LABEL_RUN}={run_id}"})
+    if len(networks) != 1:
+        raise RuntimeError(f"expected one run network, found {len(networks)}")
+    networks[0].reload()
+    return networks[0]
+
+
 def _run_gateway(client: docker.DockerClient, run_id: RunId) -> str:
     """The first address of the run's internal network, where Docker puts the host unless the
     gateway is isolated. (When isolated, nothing answers there, or a container does.)"""
-    for network in client.networks.list(filters={"label": f"{LABEL_RUN}={run_id}"}):
-        network.reload()
+    for network in [_run_network(client, run_id)]:
         for config in network.attrs.get("IPAM", {}).get("Config") or []:
             subnet = ipaddress.ip_network(config["Subnet"])
             if subnet.version == 4:
                 return str(subnet.network_address + 1)
-    raise RuntimeError("the sandbox made no run network")
+    raise RuntimeError("the run network has no IPv4 subnet")
 
 
 async def _probe(box: DockerSandbox, network: NetworkMode, ask: Mapping[str, Any]) -> Any:
@@ -280,6 +381,7 @@ async def _check_install(
         # the first command makes the run network, whose gateway is then known
         await _probe(box, NetworkMode.REGISTRY, {})
         gateway = await asyncio.to_thread(_run_gateway, client, run_id)
+        bridge = await asyncio.to_thread(_host_on_run_network, client, run_id, platform)
         host = [gateway, *await asyncio.to_thread(_outside_addresses, client)]
         ask = {
             "dns": [_LOOKUP],
@@ -289,7 +391,7 @@ async def _check_install(
         seen = await _probe(box, NetworkMode.REGISTRY, ask)
         record = box.last_egress
         denials = [str(d.reason) for d in record.denials] if record is not None else []
-        return judge_install(seen, platform=platform, host=host, denials=denials)
+        return judge_install(seen, platform=platform, host=host, denials=denials, bridge=bridge)
     except Exception as exc:
         return _failed((INSTALL_GVISOR, INSTALL_ROUTE, INSTALL_HOST, PROXY_DENIES), exc)
 
@@ -310,16 +412,20 @@ async def _check_teardown(
     try:
         install(["sleep", "30"])
         working = [label, f"{LABEL_ROLE}={ROLE_INSTALL}"]
+        ran = False
         for _ in range(600):
-            if installs[0].done() or client.containers.list(filters={"label": working}):
+            ran = bool(client.containers.list(filters={"label": working}))
+            if ran or installs[0].done():
                 break
             await asyncio.sleep(0.02)
+        if not ran:
+            problems.append("no install was seen running, so destroying during one was not tried")
         install(["true"])
         await asyncio.sleep(0.3)  # past the entry checks, waiting for the first
         await box.destroy()
         _, late = await asyncio.gather(*installs, return_exceptions=True)
-        if not isinstance(late, RuntimeError):
-            problems.append("an install queued before destroy still ran")
+        if not isinstance(late, SandboxDestroyedError):  # any other error may follow a run
+            problems.append(f"an install queued before destroy was not refused ({late!r})"[:300])
         left = client.containers.list(all=True, filters={"label": label})
         networks = client.networks.list(filters={"label": label})
         if left or networks:
@@ -392,21 +498,24 @@ async def run_selftest(
         )
         inside = [WORK_GVISOR, WORK_NETWORK, WORK_HARDENED, INSTALL_GVISOR, INSTALL_ROUTE]
         inside += [INSTALL_HOST, PROXY_DENIES, TEARDOWN]
+        box: DockerSandbox | None = None
         try:
-            box = await driver.create(spec)
-            if not isinstance(box, DockerSandbox):  # pragma: no cover - the driver makes these
-                raise TypeError("not a Docker sandbox")
-        except Exception as exc:
-            results += _failed(inside, exc)
-        else:
             try:
+                made = await driver.create(spec)
+                if not isinstance(made, DockerSandbox):  # pragma: no cover - it makes these
+                    raise TypeError("not a Docker sandbox")
+                box = made
+            except Exception as exc:
+                results += _failed(inside, exc)
+            else:
                 results += await _check_work(box, platform)
                 results += await _check_install(client, box, spec.run_id, platform)
                 results.append(await _check_teardown(client, box, spec.run_id))
-            finally:
+        finally:  # also when the create itself was interrupted
+            if box is not None:
                 with contextlib.suppress(Exception):
                     await box.destroy()
-                with contextlib.suppress(Exception):
-                    await driver.reap(spec.run_id)
+            with contextlib.suppress(Exception):
+                await driver.reap(spec.run_id)
     results.append(CheckResult(LOCKDOWN, Status.SKIP, "not checked yet: arrives in Phase 4"))
     return results

@@ -144,9 +144,11 @@ def require_isolated_gateway_support(client: docker.DockerClient) -> None:
 
 
 def create_internal_network(client: docker.DockerClient, run_id: RunId) -> str:
-    """A new internal network for `run_id`: no route out (`internal`), and the host takes no
-    address on it (isolated gateway, IPv4 and IPv6), so its members can reach each other and
-    nothing else. Refused on an engine that would ignore the isolation."""
+    """A new internal network for `run_id`: no route out (`internal`), and Docker gives the host
+    no address on it (isolated gateway, IPv4 and IPv6), so its members can reach each other and
+    nothing else. The kernel may still give the bridge an IPv6 link-local address; the members
+    have no IPv6, so they cannot use it (checked by `mpilot selftest`). Refused on an engine
+    that would ignore the isolation."""
     require_isolated_gateway_support(client)
     name = f"mpilot-int-{run_id}-{secrets.token_hex(4)}"
     client.networks.create(
@@ -402,6 +404,7 @@ class EgressProxyManager:
                 image,
                 command=proxy_command(allowlist, subnet, addresses),
                 name=name,
+                use_config_proxy=False,  # never the host's ~/.docker proxies (NFR-6)
                 runtime=runtime_name,
                 user="65534:65534",
                 read_only=True,

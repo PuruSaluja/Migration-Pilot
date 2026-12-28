@@ -17,7 +17,10 @@ from mpilot.sandbox.selftest import CheckResult, Status
 
 GVISOR = {"release": "4.19.0-gvisor", "dmesg": "[    0.000000] Starting gVisor...\n"}
 RUNC = {"release": "6.8.0-generic", "dmesg": ""}
-HARDENED = {"uid": 1000, "cap_eff": "0000000000000000", "no_new_privs": "1", "write": "EROFS"}
+NO_CAPS = dict.fromkeys(("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"), "0000000000000000")
+HARDENED = {"uid": 1000, "caps": NO_CAPS, "no_new_privs": "1", "write": "EROFS"}
+#: One on-link route, as /proc/net/route prints it: 172.20.0.0 with no gateway.
+ON_LINK = ["000014AC", "00000000"]
 CUT_OFF = {
     "interfaces": ["lo"],
     "dns": {"registry.npmjs.org": "gaierror"},
@@ -42,6 +45,9 @@ def install(**changes: Any) -> dict[str, Any]:
         **GVISOR,
         "dns": {"registry.npmjs.org": "gaierror"},
         "tcp": host(),
+        "routes": [ON_LINK],
+        "routes6": [],
+        "ipv6": [],
         "containers": ["172.20.0.3", "172.20.0.2"],
         "proxy": {
             "example.com:443": "HTTP/1.1 403 Forbidden",
@@ -76,8 +82,16 @@ def test_a_hardened_cut_off_gvisor_container_passes() -> None:
         ({"tcp": {}}, st.WORK_NETWORK),
         ({"uid": 0}, st.WORK_HARDENED),
         ({"uid": None}, st.WORK_HARDENED),
-        ({"cap_eff": "00000000a80425fb"}, st.WORK_HARDENED),
-        ({"cap_eff": None}, st.WORK_HARDENED),
+        ({"caps": {**NO_CAPS, "CapEff": "00000000a80425fb"}}, st.WORK_HARDENED),
+        # not dropped, though a non-root process has none in effect
+        ({"caps": {**NO_CAPS, "CapBnd": "00000000a80425fb"}}, st.WORK_HARDENED),
+        ({"caps": {k: v for k, v in NO_CAPS.items() if k != "CapBnd"}}, st.WORK_HARDENED),
+        ({"caps": {**NO_CAPS, "CapAmb": ""}}, st.WORK_HARDENED),
+        ({"caps": None}, st.WORK_HARDENED),
+        # only a read-only mount says EROFS: these would hide a writable root
+        ({"write": "ENOENT"}, st.WORK_HARDENED),
+        ({"write": "EACCES"}, st.WORK_HARDENED),
+        ({"write": "EDQUOT"}, st.WORK_HARDENED),
         ({"no_new_privs": "0"}, st.WORK_HARDENED),
         ({"write": "ok"}, st.WORK_HARDENED),
         ({"write": None}, st.WORK_HARDENED),
@@ -98,7 +112,11 @@ def test_without_gvisor_off_linux_is_a_warning_not_a_failure() -> None:
 
 def test_a_cut_off_install_container_behind_a_denying_proxy_passes() -> None:
     results = st.judge_install(
-        install(), platform="linux", host=["172.20.0.1"], denials=["host_not_allowlisted"]
+        install(),
+        platform="linux",
+        host=["172.20.0.1"],
+        denials=["host_not_allowlisted"],
+        bridge=[],
     )
     assert set(statuses(results).values()) == {Status.PASS}
     assert len(results) == 4
@@ -111,6 +129,12 @@ def test_a_cut_off_install_container_behind_a_denying_proxy_passes() -> None:
         ({"dns": {"registry.npmjs.org": "ok 104.16.0.1"}}, st.INSTALL_ROUTE),
         ({"tcp": host(outside="connected")}, st.INSTALL_ROUTE),
         ({"tcp": {k: v for k, v in host().items() if k != "1.1.1.1:443"}}, st.INSTALL_ROUTE),
+        # a packet-dropping firewall makes every attempt time out; the table still tells
+        ({"tcp": host(outside="timeout"), "routes": [["00000000", "010014AC"]]}, st.INSTALL_ROUTE),
+        ({"routes": [ON_LINK, ["0000000A", "010014AC"]]}, st.INSTALL_ROUTE),
+        ({"routes": None}, st.INSTALL_ROUTE),
+        ({"routes": []}, st.INSTALL_ROUTE),
+        ({"routes6": ["0" * 32 + "/00"]}, st.INSTALL_ROUTE),
         # anything that answers is the host answering, a refusal included
         ({"tcp": host("ECONNREFUSED")}, st.INSTALL_HOST),
         ({"tcp": host("connected")}, st.INSTALL_HOST),
@@ -131,6 +155,7 @@ def test_each_weakness_of_the_install_container_fails_its_check(
             platform="linux",
             host=["172.20.0.1"],
             denials=["host_not_allowlisted"],
+            bridge=[],
         )
     )
     assert results[failed] is Status.FAIL
@@ -139,7 +164,7 @@ def test_each_weakness_of_the_install_container_fails_its_check(
 
 def test_a_denial_the_proxy_did_not_record_fails() -> None:
     results = statuses(
-        st.judge_install(install(), platform="linux", host=["172.20.0.1"], denials=[])
+        st.judge_install(install(), platform="linux", host=["172.20.0.1"], denials=[], bridge=[])
     )
     assert results[st.PROXY_DENIES] is Status.FAIL
 
@@ -150,14 +175,16 @@ def test_a_container_holding_the_gateway_address_is_not_the_host() -> None:
     )
     seen["containers"] = [HOST, "172.20.0.2"]
     results = st.judge_install(
-        seen, platform="linux", host=[HOST, "10.0.0.1"], denials=["host_not_allowlisted"]
+        seen, platform="linux", host=[HOST, "10.0.0.1"], denials=["host_not_allowlisted"], bridge=[]
     )
     assert statuses(results)[st.INSTALL_HOST] is Status.PASS
 
 
 def test_no_host_address_to_try_is_a_failure_not_a_pass() -> None:
     results = statuses(
-        st.judge_install(install(), platform="linux", host=[], denials=["host_not_allowlisted"])
+        st.judge_install(
+            install(), platform="linux", host=[], denials=["host_not_allowlisted"], bridge=[]
+        )
     )
     assert results[st.INSTALL_HOST] is Status.FAIL
 
@@ -212,7 +239,11 @@ def test_one_unlisted_host_let_through_fails_even_when_the_other_is_denied() -> 
         "1.1.1.1:443": "HTTP/1.1 403 Forbidden",
     }
     results = st.judge_install(
-        install(proxy=answers), platform="linux", host=[HOST], denials=["host_not_allowlisted"]
+        install(proxy=answers),
+        platform="linux",
+        host=[HOST],
+        denials=["host_not_allowlisted"],
+        bridge=[],
     )
     assert statuses(results)[st.PROXY_DENIES] is Status.FAIL
 
@@ -224,5 +255,38 @@ def test_a_run_without_a_network_has_no_gateway_to_try() -> None:
             def list(filters: object) -> list[object]:
                 return []
 
-    with pytest.raises(RuntimeError, match="no run network"):
+    with pytest.raises(RuntimeError, match="one run network, found 0"):
         st._run_gateway(NoNetworks(), st.new_run_id())  # type: ignore[arg-type]
+
+
+LINK_LOCAL = "fe80::42:acff:fe14:1"
+
+
+@pytest.mark.parametrize(
+    ("bridge", "changes", "status"),
+    [
+        ([], {}, Status.PASS),
+        (["172.20.0.1"], {}, Status.FAIL),  # though every attempt to reach it timed out
+        (["fd00::1"], {}, Status.FAIL),
+        ([LINK_LOCAL], {}, Status.PASS),  # the kernel's own; no use to a member without IPv6
+        ([LINK_LOCAL], {"ipv6": ["eth0"]}, Status.FAIL),
+        ([LINK_LOCAL], {"ipv6": None}, Status.FAIL),
+    ],
+)
+def test_the_host_on_the_run_network_is_seen_from_the_host(
+    bridge: list[str], changes: dict[str, Any], status: Status
+) -> None:
+    results = st.judge_install(
+        install(**changes),
+        platform="linux",
+        host=[HOST],
+        denials=["host_not_allowlisted"],
+        bridge=bridge,
+    )
+    assert statuses(results)[st.INSTALL_HOST] is status
+
+
+def test_interface_addresses_are_read_and_a_missing_interface_is_an_error() -> None:
+    assert "127.0.0.1" in st._interface_addresses("lo")
+    with pytest.raises(OSError, match=r"no-such|No such|interface"):
+        st._interface_addresses("no-such-if")

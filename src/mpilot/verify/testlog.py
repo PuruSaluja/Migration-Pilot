@@ -168,7 +168,9 @@ _PY_SUMMARY = re.compile(
     r" in \d+(?:\.\d+)?s(?: \(\d+:\d\d:\d\d\))?(?: =+)?$"
 )
 _PY_STATUS = "PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS"
-_PY_LIST = re.compile(rf"^(\S.*?::\S.*?) ({_PY_STATUS})(?: \(.*\))?(?:\s+\[\s*\d+%\])?$")
+_PY_LISTED = re.compile(rf" ({_PY_STATUS})(?= \(|$)")
+_PY_NODE = re.compile(r"::\S")
+_PY_PERCENT = re.compile(r"\s\[\s*\d+%\]$")
 _PY_XDIST = re.compile(rf"^\[gw\d+\] (?:\[\s*\d+%\] )?({_PY_STATUS}) (\S.*)$")
 _PY_SHORT_HEADER = re.compile(r"^=+ short test summary info =+$")
 _PY_SHORT = re.compile(r"^(FAILED|ERROR|PASSED|XFAIL|XPASS) (\S.*)$")
@@ -195,6 +197,21 @@ def _split_node(rest: str) -> tuple[str, str]:
         elif depth == 0 and rest.startswith(" - ", i):
             return rest[:i], rest[i + 3 :]
     return rest, ""
+
+
+def _listed(line: str) -> tuple[str, str] | None:
+    """(node id, status) of a `-v` line, `node STATUS (reason)   [ 12%]`. Searched piece by
+    piece: this is repository output, and one pattern for the whole line backtracks cubically."""
+    if m := _PY_PERCENT.search(line, max(0, len(line) - 12)):
+        line = line[: m.start()].rstrip()
+    reason = line.endswith(")")
+    for m in _PY_LISTED.finditer(line):
+        if m.end() != len(line) and not reason:
+            continue  # part of the node id
+        node = line[: m.start()]
+        if node and not node[0].isspace() and _PY_NODE.search(node, 1):
+            return node, m[1]
+    return None
 
 
 def _parse_pytest(lines: list[str], raw: _Raw) -> None:
@@ -228,8 +245,8 @@ def _parse_pytest(lines: list[str], raw: _Raw) -> None:
                         raise LogParseError(f"more than {raw.max_cases} cases in the output")
         elif m := _PY_XDIST.match(line):
             raw.list(_case(pytest_id_from_nodeid(m[2]), _PY_OUTCOME[m[1]]))
-        elif m := _PY_LIST.match(line):
-            raw.list(_case(pytest_id_from_nodeid(m[1]), _PY_OUTCOME[m[2]]))
+        elif listed := _listed(line):
+            raw.list(_case(pytest_id_from_nodeid(listed[0]), _PY_OUTCOME[listed[1]]))
     if raw.listed:
         raw.failures = [c for c in short if c.outcome in _FAILING]
     else:

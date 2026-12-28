@@ -166,7 +166,7 @@ class IntakeSettings(_Section):
 class BaselineSettings(_Section):
     """FR-4."""
 
-    runs: PositiveInt = 3
+    runs: Annotated[int, Field(ge=2)] = 3  # one run cannot show a flaky test
     max_flaky_pct: Percent = 5.0
 
 

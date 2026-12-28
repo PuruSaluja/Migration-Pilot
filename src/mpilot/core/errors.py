@@ -46,6 +46,11 @@ class AttemptCapError(MpilotError):
     category BUDGET_EXHAUSTED (§7.4 Budget endings)."""
 
 
+class SandboxDestroyedError(MpilotError, RuntimeError):
+    """A command, freeze or install was refused because its sandbox was destroyed. A
+    `RuntimeError` too, as the `Sandbox` protocol says."""
+
+
 class PathEscapeError(MpilotError):
     """A workspace path tried to leave the workspace, follow a symlink, or open something that
     is not a regular file or directory (§9.5, FR-10). The tool call is denied."""
