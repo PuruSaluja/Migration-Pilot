@@ -26,7 +26,6 @@ from dataclasses import dataclass
 from typing import Final
 
 from mpilot.core.errors import InputError
-from mpilot.core.types import RunId
 from mpilot.detect.ci import CiSignals, read_ci_node, read_ci_python
 from mpilot.detect.common import Detected, JunitInvocation
 from mpilot.detect.node import (
@@ -45,9 +44,7 @@ from mpilot.detect.python import (
 )
 from mpilot.detect.python import junit_invocation as python_junit
 from mpilot.knowledge.base import DetectOverrides
-from mpilot.models.coordination import Lease
-from mpilot.models.domain import Ecosystem, EnvProfile, Run
-from mpilot.orchestrator.base import RunStore
+from mpilot.models.domain import Ecosystem, EnvProfile
 from mpilot.policy.gate import TreeReader
 from mpilot.sandbox import images
 
@@ -257,11 +254,3 @@ def detect_env(
         python=python,
         heuristic_test_cmd=h_test.value if h_test else None,
     )
-
-
-def persist_env(store: RunStore, run_id: RunId, profile: EnvProfile, *, lease: Lease) -> Run:
-    """Store `profile` as the run's `env` (FR-3: the result is persisted). Needs the run's
-    driver lease; changes nothing else on the run. `KeyError` for an unknown run."""
-    updated = store.get_run(run_id).model_copy(update={"env": profile})
-    store.save_run(updated, lease=lease)
-    return updated

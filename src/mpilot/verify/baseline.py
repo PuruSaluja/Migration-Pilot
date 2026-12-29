@@ -32,7 +32,6 @@ from typing import Final
 from mpilot.core.types import NetworkMode, RunId
 from mpilot.detect.env import EnvDetection
 from mpilot.models.artifacts import ArtifactRules
-from mpilot.models.coordination import Lease
 from mpilot.models.domain import (
     Baseline,
     BaselineProblem,
@@ -42,7 +41,6 @@ from mpilot.models.domain import (
     VerifyStage,
     VerifyStageResult,
 )
-from mpilot.orchestrator.base import RunStore
 from mpilot.policy.gate import TreeReader
 from mpilot.policy.runner_config import (
     MAX_OUTPUT_BYTES,
@@ -418,11 +416,3 @@ async def run_baseline(
         warnings=_unique(warnings),
         runner_config=resolved.comparable if resolved is not None else None,
     )
-
-
-def persist_baseline(store: RunStore, baseline: Baseline, *, lease: Lease) -> None:
-    """Store the baseline (one per run) and then each of its test runs. Needs the run's
-    driver lease; a second baseline for a run is refused before anything is added."""
-    store.put(baseline, lease=lease)
-    for result in baseline.runs:
-        store.append(result, lease=lease)

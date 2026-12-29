@@ -12,7 +12,6 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -506,27 +505,6 @@ def test_a_test_run_that_changes_a_test_file_is_reported() -> None:
         b.test_file_hashes["tests/test_a.py"]
         == hashlib.sha256(PY_REPO["tests/test_a.py"].encode()).hexdigest()
     )
-
-
-def test_the_baseline_is_stored_with_its_runs_once(tmp_path: Path) -> None:
-    from test_store import run as make_run  # the store tests' run factory
-
-    from mpilot.models.domain import Baseline
-    from mpilot.models.store import SqliteRunStore, StoreError
-    from mpilot.verify.baseline import persist_baseline
-
-    b, _ = baseline_of(PY_REPO, {"--junitxml": reports(GREEN, GREEN, GREEN)})
-    store = SqliteRunStore.open(tmp_path / "db.sqlite")
-    store.migrate()
-    store.create_run(make_run(id=RUN))
-    lease = store.acquire_lease(RUN, "test", ttl_s=60)
-    persist_baseline(store, b, lease=lease)
-    assert store.rows(RUN, Baseline) == [b]
-    assert len(store.rows(RUN, TestResult)) == 3
-    with pytest.raises(StoreError, match="already"):
-        persist_baseline(store, b, lease=lease)
-    assert len(store.rows(RUN, TestResult)) == 3
-    store.close()
 
 
 def test_a_command_stopped_at_the_disk_limit_has_no_result() -> None:

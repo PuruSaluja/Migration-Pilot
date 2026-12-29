@@ -27,6 +27,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
 
+from pydantic import ValidationError
+
 from mpilot.core.clock import Clock, SystemClock
 from mpilot.core.errors import (
     AttemptCapError,
@@ -40,6 +42,7 @@ from mpilot.core.errors import (
     UsageLimitError,
 )
 from mpilot.core.types import FailureCategory, RunId, RunStatus, new_run_id
+from mpilot.knowledge.base import DetectOverrides
 from mpilot.knowledge.goal import GoalFlags, parse_goal
 from mpilot.models.coordination import Lease, PlanDecision
 from mpilot.models.domain import LLMCall, Plan, Run, RunRequest, ToolCall
@@ -76,10 +79,19 @@ _CANCELLED: Final = StepResult(RunEvent.CANCELLED)  # why is in the request
 UNTIMED: Final = frozenset({RunStatus.PR_OPENED, RunStatus.ESCALATED, RunStatus.AWAITING_APPROVAL})
 
 
+def goal_flags(req: RunRequest) -> GoalFlags:
+    return GoalFlags(
+        package=req.package,
+        from_version=req.from_version,
+        to=req.to_version,
+        replace="=".join(req.replace) if req.replace else None,
+    )
+
+
 def check_request(req: RunRequest) -> RunRequest:
     """What can be said about a request before a run exists. `InputError` (exit 2) for a
-    repository or goal nobody can read. A local folder becomes an absolute path: another process,
-    started elsewhere, may resume the run."""
+    repository, goal or test command nobody can read. A local folder becomes an absolute path:
+    another process, started elsewhere, may resume the run."""
     source = parse_repo(req.repo)
     if isinstance(source, Path):
         folder = Path(os.path.abspath(source.expanduser()))
@@ -87,13 +99,11 @@ def check_request(req: RunRequest) -> RunRequest:
             raise InputError(f"{req.repo} is not a folder")
         req = req.model_copy(update={"repo": str(folder)})
     if req.goal or req.package or req.replace:  # else a bot PR says what to do (FR-19)
-        flags = GoalFlags(
-            package=req.package,
-            from_version=req.from_version,
-            to=req.to_version,
-            replace="=".join(req.replace) if req.replace else None,
-        )
-        parse_goal(req.goal or "", flags)
+        parse_goal(req.goal or "", goal_flags(req))
+    try:
+        DetectOverrides(test_cmd=req.test_cmd)
+    except ValidationError as exc:
+        raise InputError(f"--test-cmd: {exc.errors()[0]['msg']}") from exc
     return req
 
 
@@ -163,6 +173,7 @@ class RunDriver[B: Workbench]:
         open_bench: Callable[[Run], B],
         budget_for: Callable[[Run, BudgetState], BudgetManager],
         config_hash: str,
+        preflight: Callable[[], None] | None = None,
         table: TransitionTable | None = None,
         clock: Clock | None = None,
         lease_ttl_s: float = 60.0,
@@ -177,6 +188,7 @@ class RunDriver[B: Workbench]:
         self._open_bench = open_bench
         self._budget_for = budget_for
         self._config_hash = config_hash
+        self._preflight = preflight  # raises if this host cannot run anything (§9.5)
         self._table = table or RunTransitions()
         self._clock = clock or SystemClock()
         self._ttl_s = lease_ttl_s
@@ -190,6 +202,8 @@ class RunDriver[B: Workbench]:
 
     async def start(self, req: RunRequest) -> RunId:
         req = check_request(req)
+        if self._preflight is not None:
+            self._preflight()
         run = Run(
             id=new_run_id(),
             created_at=self._clock.now(),

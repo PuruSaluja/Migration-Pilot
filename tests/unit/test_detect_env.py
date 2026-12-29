@@ -9,25 +9,18 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from datetime import UTC, datetime
-from pathlib import Path
 
 import pytest
-from test_store import RUN, lease_for, run
 
-from mpilot.core.clock import FakeClock
 from mpilot.core.errors import InputError
 from mpilot.detect.env import (
     EnvDetection,
     EnvDetectionError,
     detect_env,
-    persist_env,
 )
 from mpilot.knowledge.base import DetectOverrides
 from mpilot.models.domain import Ecosystem, EnvProfile
-from mpilot.models.store import SqliteRunStore
 from mpilot.testing.doubles import DictTree
-from mpilot.testing.infra_doubles import MemoryStore
 
 COMMIT = "a" * 40
 CI = ".github/workflows/ci.yml"
@@ -377,58 +370,6 @@ def test_junit_flags_follow_the_heuristic_command_only() -> None:
     inv = python.junit("junit.xml")
     assert inv is not None
     assert inv.cmd.endswith("--junitxml=junit.xml")
-
-
-# --- persistence --------------------------------------------------------------------------------
-
-
-def stores(tmp_path: Path) -> list[object]:
-    return [
-        MemoryStore(),
-        SqliteRunStore.open(tmp_path / "mpilot.db", FakeClock(datetime(2026, 11, 22, tzinfo=UTC))),
-    ]
-
-
-def test_the_profile_is_stored_on_the_run(tmp_path: Path) -> None:
-    profile = detect(node_files()).profile
-    for store in stores(tmp_path):
-        store.create_run(run(env=None))  # type: ignore[attr-defined]
-        lease = lease_for(store)
-        stored = persist_env(store, RUN, profile, lease=lease)  # type: ignore[arg-type]
-        assert stored.env == profile
-        assert store.get_run(RUN).env == profile  # type: ignore[attr-defined]
-
-
-def test_persisting_does_not_touch_anything_else_on_the_run(tmp_path: Path) -> None:
-    profile = detect(node_files()).profile
-    for store in stores(tmp_path):
-        before = run(env=None)
-        store.create_run(before)  # type: ignore[attr-defined]
-        persist_env(store, RUN, profile, lease=lease_for(store))  # type: ignore[arg-type]
-        after = store.get_run(RUN)  # type: ignore[attr-defined]
-        assert after.model_copy(update={"env": None}) == before
-
-
-def test_persisting_needs_the_runs_lease(tmp_path: Path) -> None:
-    from mpilot.core.errors import LeaseLostError
-
-    profile = detect(node_files()).profile
-    for store in stores(tmp_path):
-        store.create_run(run(env=None))  # type: ignore[attr-defined]
-        held = lease_for(store)
-        stale = held.model_copy(update={"token": held.token + 5})
-        with pytest.raises(LeaseLostError):
-            persist_env(store, RUN, profile, lease=stale)  # type: ignore[arg-type]
-        assert store.get_run(RUN).env is None  # type: ignore[attr-defined]
-
-
-def test_an_unknown_run_is_a_key_error(tmp_path: Path) -> None:
-    profile = detect(node_files()).profile
-    store = MemoryStore()
-    store.create_run(run(env=None))
-    held = lease_for(store)
-    with pytest.raises(KeyError):
-        persist_env(store, RUN.__class__("nope"), profile, lease=held)
 
 
 def test_show_config_follows_the_heuristic_command_only() -> None:
