@@ -576,6 +576,22 @@ class HostWorkspace:
             data, st = self._read_regular(dirfd, name, rel, max_bytes)
             return FileBlob(mode=_git_mode(st), data=data)
 
+    def put_file(self, rel: str, data: bytes) -> None:
+        self._require_frozen()
+        parts = _parts(rel)
+        with (
+            _contained(rel),
+            _closing(self._open_root()) as root,
+            _closing(self._open_dir(root, parts[:-1], create=False)) as dirfd,
+        ):
+            try:
+                fd, existing = self._open_regular(dirfd, parts[-1], rel, os.O_RDONLY)
+            except FileNotFoundError:
+                self._create_file(dirfd, parts[-1], data, 0o644)
+                return
+            os.close(fd)
+            self._replace_file(dirfd, parts[-1], data, stat.S_IMODE(existing.st_mode))
+
     def write_text(self, rel: str, content: str, *, create: bool) -> FileDiff:
         self._require_frozen()
         parts = _parts(rel)

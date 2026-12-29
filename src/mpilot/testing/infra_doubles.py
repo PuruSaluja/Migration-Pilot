@@ -116,6 +116,7 @@ from mpilot.sandbox.base import (
     CacheMode,
     ContainerRuntime,
     ExecResult,
+    FetchResult,
     FreezeMechanism,
     RuntimeInfo,
     Sandbox,
@@ -165,6 +166,13 @@ class FakeSandbox:
         )
     )
     execs: list[tuple[tuple[str, ...], NetworkMode]] = field(default_factory=list)
+    #: `fetch`: the calls, and the files it finds and its result (`result` unless given).
+    fetches: list[tuple[tuple[str, ...], dict[str, FileBlob], frozenset[str]]] = field(
+        default_factory=list
+    )
+    fetched: dict[str, bytes] = field(default_factory=dict)
+    fetch_result: ExecResult | None = None
+    denied: tuple[str, ...] = ()
     is_frozen: bool = False
     destroyed: bool = False
     export_entries: dict[str, TreeEntry] = field(default_factory=dict)
@@ -184,6 +192,21 @@ class FakeSandbox:
             raise RuntimeError("exec after destroy")
         self.execs.append((tuple(argv), network))
         return self.result
+
+    async def fetch(
+        self,
+        argv: Sequence[str],
+        *,
+        files: Mapping[str, FileBlob],
+        hosts: frozenset[str],
+        take: Sequence[str] = (),
+        timeout_s: int,
+    ) -> FetchResult:
+        if self.is_frozen or self.destroyed:
+            raise RuntimeError("fetch while frozen or after destroy")
+        self.fetches.append((tuple(argv), dict(files), hosts))
+        found = {name: self.fetched[name] for name in take if name in self.fetched}
+        return FetchResult(result=self.fetch_result or self.result, files=found, denied=self.denied)
 
     def frozen(self) -> AbstractAsyncContextManager[None]:
         @asynccontextmanager
@@ -289,6 +312,12 @@ class MemoryWorkspace:
         kind = ChangeKind.ADDED if create else ChangeKind.MODIFIED
         return FileDiff(path=rel, kind=kind, unified=f"+++ {rel}\n")
 
+    def put_file(self, rel: str, data: bytes) -> None:
+        rel = self._check(rel)
+        if rel in self.files:
+            self._regular(rel)
+        self.files[rel] = FileBlob(mode="100644", data=data)
+
     def delete(self, rel: str) -> FileDiff:
         self._regular(rel)
         del self.files[rel]
@@ -352,6 +381,12 @@ class BlobTree:
             return blob.data.decode()
         except UnicodeDecodeError:
             return None
+
+    def read_bytes(self, rel_path: str, max_bytes: int) -> bytes | None:
+        blob = self.files.get(rel_path)
+        if blob is None or blob.mode == _LINK or len(blob.data) > max_bytes:
+            return None
+        return blob.data
 
 
 def _commit_id(files: Mapping[str, FileBlob], salt: str) -> str:

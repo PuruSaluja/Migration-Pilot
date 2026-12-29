@@ -7,11 +7,12 @@ resolved config. It never edits the repository. It does not raise for a reposito
 cannot be used: `Baseline.problems` says why, `Baseline.end_status()` how the run ends.
 
 Commands come from the `EnvProfile` and run with `sh -c` from the workspace root; only the
-install has the registry. Results come from the JUnit report where the runner can write one,
-otherwise from the whole output, redirected to a file so that no tail is cut. The files the
-baseline asks for are read while the sandbox is frozen and removed inside it, so the host
-writes nothing to the workspace (`sandbox_io.py`). A usable baseline gets one more run for
-coverage (`coverage.py`, D4), which is not part of the judged runs.
+install has the registry (`install.py`). Results come from the JUnit report where the runner
+can write one, otherwise from the whole output, redirected to a file so that no tail is cut.
+The files the baseline asks for are read while the sandbox is frozen and removed inside it, so
+the host writes nothing to the workspace (`sandbox_io.py`), except the lockfile of a repository
+that has none. A usable baseline gets one more run for coverage (`coverage.py`, D4), which is
+not part of the judged runs.
 
 The rules that decide (`judge`) are pure:
 - a timed-out suite, a run whose exit code contradicts its results, or a test that fails in
@@ -29,7 +30,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
-from mpilot.core.types import NetworkMode, RunId
+from mpilot.core.types import RunId
 from mpilot.detect.env import EnvDetection
 from mpilot.models.artifacts import ArtifactRules
 from mpilot.models.domain import (
@@ -52,6 +53,7 @@ from mpilot.policy.test_files import hash_test_files
 from mpilot.policy.test_scan import build_classifier
 from mpilot.sandbox.base import ExecResult, Sandbox, Workspace
 from mpilot.verify.coverage import measure_coverage
+from mpilot.verify.install import install
 from mpilot.verify.junit import MAX_JUNIT_BYTES, JunitParseError, parse_junit
 from mpilot.verify.results import ParsedTests, Runner, to_test_result
 from mpilot.verify.sandbox_io import UnreadableError, free_name, remove, sh, take, walk
@@ -328,7 +330,7 @@ async def run_baseline(
     stages = [
         _stage_result(
             VerifyStage.INSTALL,
-            await sh(sb, env.install_cmd, network=NetworkMode.REGISTRY),
+            await install(sb, ws, detection, tree),
         )
     ]
     warnings = list(sb.warnings)

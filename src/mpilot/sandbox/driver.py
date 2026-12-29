@@ -59,11 +59,12 @@ from mpilot.core.errors import (
     SandboxDestroyedError,
 )
 from mpilot.core.types import NetworkMode, RunId
-from mpilot.models.artifacts import ExportManifest
+from mpilot.models.artifacts import ExportManifest, FileBlob
 from mpilot.sandbox.base import (
     CacheMode,
     ContainerRuntime,
     ExecResult,
+    FetchResult,
     FreezeMechanism,
     RuntimeInfo,
     Sandbox,
@@ -78,6 +79,7 @@ from mpilot.sandbox.cache import (
     cache_env,
     cache_volume,
     check_key,
+    remove_tree,
 )
 from mpilot.sandbox.disk import DISK_POLL_S, GIB, human_bytes, tmpfs_options
 from mpilot.sandbox.labels import LABEL_ROLE, LABEL_RUN, ROLE_INSTALL, ROLE_PROXY, ROLE_WORK
@@ -90,6 +92,7 @@ from mpilot.sandbox.network import (
     remove_network,
     require_members,
 )
+from mpilot.sandbox.proxy.server import Deny
 from mpilot.sandbox.workspace import HostWorkspace
 
 logger = logging.getLogger(__name__)
@@ -274,7 +277,13 @@ class _Stream:
             self.finished.set_result(None)
 
 
-_InstallFactory = Callable[[str, Mapping[str, str]], Awaitable["DockerSandbox"]]
+#: (the run's network, extra environment, the folder mounted at /workspace)
+_InstallFactory = Callable[[str, Mapping[str, str], Path], Awaitable["DockerSandbox"]]
+#: One file `fetch` brings back.
+_MAX_TAKEN_BYTES: Final = 64 * 1024 * 1024
+FETCH_DIR_PREFIX: Final = "fetch-"
+#: The proxy's reasons that mean "not a host on the list" (others: a broken connection).
+_NOT_ALLOWED: Final = frozenset({Deny.NOT_ALLOWED, Deny.PORT, Deny.IP_LITERAL})
 
 
 @dataclass(frozen=True)
@@ -335,6 +344,7 @@ class DockerSandbox:
         #: Work that outlives the call that started it (the kill of a cancelled exec, a thaw
         #: whose caller was cancelled). `exec` and `frozen()` wait for it before starting.
         self._pending: set[asyncio.Task[Any]] = set()
+        self._fetch_removals: set[asyncio.Task[Any]] = set()  # part of `_pending`
         self._mechanism = FreezeMechanism.PAUSE
         self._main_pid = ""
         self.tail_bytes = tail_bytes
@@ -614,13 +624,74 @@ class DockerSandbox:
         self._active += 1
         try:
             if network is NetworkMode.REGISTRY:
-                return await self._exec_registry(list(argv), timeout_s, cwd, env or {})
+                return await self._exec_registry(
+                    list(argv), timeout_s, cwd, env or {}, None, self._workspace
+                )
             return await self._exec_counted(list(argv), timeout_s, cwd, env or {})
         finally:
             self._active -= 1
 
+    async def fetch(
+        self,
+        argv: Sequence[str],
+        *,
+        files: Mapping[str, FileBlob],
+        hosts: frozenset[str],
+        take: Sequence[str] = (),
+        timeout_s: int,
+    ) -> FetchResult:
+        if self._ending:
+            raise SandboxDestroyedError("the sandbox was destroyed")
+        if self._egress is None or self._make_install is None:
+            raise RuntimeError("fetching needs an egress proxy: DockerDriver(egress=...)")
+        if not argv or timeout_s <= 0:
+            raise ValueError("fetch needs a command and a positive timeout")
+        allowed = hosts & frozenset(self._egress.settings.egress_allowlist)
+        if not allowed:
+            raise ValueError(f"none of {sorted(hosts)} is on the egress allowlist")
+        await self._drain_pending()
+        self._require_exec_allowed()
+        self._active += 1
+        # Next to the workspace: on the same limited filesystem, and never inside it.
+        folder = self._workspace.parent / f"{FETCH_DIR_PREFIX}{secrets.token_hex(6)}"
+        try:
+            await asyncio.shield(
+                self._background(asyncio.to_thread(_make_fetch_folder, folder, files))
+            )
+            result = await self._exec_registry(
+                list(argv), timeout_s, "/workspace", {}, allowed, folder
+            )
+            egress = self.last_egress  # before anything is awaited: another fetch may be next
+            # The container is gone (verified), so the host may read what it left.
+            taken = await asyncio.to_thread(_take_files, folder, take)
+        finally:
+            try:
+                removal = self._background(self._remove_fetch_folder(folder))
+                self._fetch_removals.add(removal)
+                removal.add_done_callback(self._fetch_removals.discard)
+                await asyncio.shield(removal)
+            finally:
+                self._active -= 1
+        denials = egress.denials if egress is not None else ()
+        denied = tuple(sorted({e.target for e in denials if e.target and e.reason in _NOT_ALLOWED}))
+        return FetchResult(result=result, files=taken, denied=denied)
+
+    async def _remove_fetch_folder(self, folder: Path) -> None:
+        """Once nothing writes to it any more: a cancelled fetch may still be cleaning up.
+        Removals do not wait for each other."""
+        while others := self._pending - self._fetch_removals:
+            await asyncio.wait(others)
+        if await asyncio.to_thread(folder.exists):
+            await asyncio.to_thread(remove_tree, folder)
+
     async def _exec_registry(
-        self, argv: list[str], timeout_s: int, cwd: str, env: Mapping[str, str]
+        self,
+        argv: list[str],
+        timeout_s: int,
+        cwd: str,
+        env: Mapping[str, str],
+        hosts: frozenset[str] | None,  # None: the whole allowlist
+        workspace: Path,
     ) -> ExecResult:
         """One install: a fresh proxy and install container on the run's internal network,
         both removed (and verified gone) before this returns, even on error or cancellation.
@@ -631,10 +702,16 @@ class DockerSandbox:
         while Docker is still creating it cannot lose the handle, and the cleanup waits for
         each step to finish before removing what it made."""
         async with self._install_lock:
-            return await self._exec_registry_locked(argv, timeout_s, cwd, env)
+            return await self._exec_registry_locked(argv, timeout_s, cwd, env, hosts, workspace)
 
     async def _exec_registry_locked(
-        self, argv: list[str], timeout_s: int, cwd: str, env: Mapping[str, str]
+        self,
+        argv: list[str],
+        timeout_s: int,
+        cwd: str,
+        env: Mapping[str, str],
+        hosts: frozenset[str] | None,
+        workspace: Path,
     ) -> ExecResult:
         # Checked again now that the lock is held: while this install waited, the one before
         # it may have ended (its cleanup is waited out here) or the sandbox been destroyed
@@ -645,12 +722,20 @@ class DockerSandbox:
         if egress is None or make_install is None:  # exec checked this already
             raise RuntimeError("REGISTRY commands need an egress proxy")
         self.last_egress = None  # never a previous install's record (P2-09 review)
+        settings = egress.settings
+        if hosts is not None:
+            allowed = [h for h in settings.egress_allowlist if h in hosts]
+            settings = settings.model_copy(update={"egress_allowlist": allowed})
+        limit = self.disk_limit_bytes
+        if workspace != self._workspace:  # one budget: what the workspace takes is not free
+            used = await asyncio.to_thread(self._meter.disk_usage_bytes, limit)
+            limit = max(limit - used, 1)
         network = await asyncio.shield(self._background(self._run_network()))
         starting = self._background(
             egress.manager.start(
                 run_id=self._run_id,
                 internal_network=network,
-                settings=egress.settings,
+                settings=settings,
                 image=egress.proxy_image,
             )
         )
@@ -659,12 +744,12 @@ class DockerSandbox:
         try:
             proxy = await asyncio.shield(starting)
             await asyncio.to_thread(require_members, self._client, network, {proxy.container_id})
-            creating = self._background(make_install(network, proxy_env(proxy)))
+            creating = self._background(make_install(network, proxy_env(proxy), workspace))
             install = await asyncio.shield(creating)
             # The install container runs with this sandbox's current tunables.
             install.tail_bytes = self.tail_bytes
             install.disk_poll_s = self.disk_poll_s
-            install.disk_limit_bytes = self.disk_limit_bytes
+            install.disk_limit_bytes = limit
             await asyncio.to_thread(
                 require_members, self._client, network, {proxy.container_id, install.container_id}
             )
@@ -1086,6 +1171,22 @@ def _result(
     )
 
 
+def _make_fetch_folder(folder: Path, files: Mapping[str, FileBlob]) -> None:
+    folder.mkdir(mode=0o755)
+    HostWorkspace(folder).replace_tree(files)
+
+
+def _take_files(folder: Path, names: Sequence[str]) -> dict[str, bytes]:
+    """The regular files among `names`. Raises PathEscapeError for one that is too large."""
+    found = {}
+    for name in names:
+        with contextlib.suppress(FileNotFoundError, IsADirectoryError):
+            blob = HostWorkspace(folder).read_blob(name, max_bytes=_MAX_TAKEN_BYTES)
+            if blob.mode != "120000":
+                found[name] = blob.data
+    return found
+
+
 class DockerDriver:
     """`SandboxDriver` over the Docker daemon. `client` defaults to `docker.from_env()`;
     `runsc_name`/`runc_name` are the runtime names registered with the daemon (tests inject
@@ -1275,9 +1376,17 @@ class DockerDriver:
         plan: _CachePlan | None,
         warnings: Sequence[str],
     ) -> _InstallFactory:
-        async def make(network: str, extra_env: Mapping[str, str]) -> DockerSandbox:
+        async def make(
+            network: str, extra_env: Mapping[str, str], workspace: Path
+        ) -> DockerSandbox:
             container = await asyncio.to_thread(
-                self._start, spec, runtime_name, plan, install_network=network, extra_env=extra_env
+                self._start,
+                spec,
+                runtime_name,
+                plan,
+                workspace=workspace,
+                install_network=network,
+                extra_env=extra_env,
             )
             # The cache store is not passed: a fresh cache belongs to the work sandbox, which
             # removes it; the install container only writes into it. The meter still counts it.
@@ -1286,7 +1395,7 @@ class DockerDriver:
                 str(container.id),
                 name=str(container.name),
                 run_id=spec.run_id,
-                workspace=spec.workspace_host_path,
+                workspace=workspace,
                 disk_limit_bytes=spec.limits.disk_gb * GIB,
                 runtime=runtime,
                 warnings=warnings,
@@ -1302,6 +1411,7 @@ class DockerDriver:
         runtime_name: str,
         plan: _CachePlan | None,
         *,
+        workspace: Path | None = None,
         install_network: str | None = None,
         extra_env: Mapping[str, str] | None = None,
     ) -> Any:
@@ -1312,7 +1422,7 @@ class DockerDriver:
         install = install_network is not None
         name = f"mpilot-{'install' if install else 'work'}-{secrets.token_hex(6)}"
         limits = spec.limits
-        volumes = {str(spec.workspace_host_path): {"bind": "/workspace", "mode": "rw"}}
+        volumes = {str(workspace or spec.workspace_host_path): {"bind": "/workspace", "mode": "rw"}}
         environment = {**spec.env, "HOME": CONTAINER_HOME}
         role = CacheRole.INSTALL if install else CacheRole.WORK
         if plan is not None:

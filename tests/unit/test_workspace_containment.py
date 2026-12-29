@@ -66,6 +66,7 @@ def _ops(ws: HostWorkspace, rel: str) -> dict[str, Callable[[], object]]:
         "read_blob": lambda: ws.read_blob(rel, max_bytes=1 << 20),
         "write_create": lambda: ws.write_text(rel, "x\n", create=True),
         "write_modify": lambda: ws.write_text(rel, "x\n", create=False),
+        "put_file": lambda: ws.put_file(rel, b"x\n"),
         "delete": lambda: ws.delete(rel),
         "list_dir": lambda: ws.list_dir(rel, 1),
     }
@@ -174,7 +175,7 @@ def test_a_symlinked_file_is_never_followed(tree: Tree, absolute: bool) -> None:
     target = tree.outside / "secret.txt" if absolute else Path("../outside/secret.txt")
     (tree.root / "link.txt").symlink_to(target)
     ws = tree.ws
-    for name in ("read_text", "write_modify", "write_create", "delete"):
+    for name in ("read_text", "write_modify", "write_create", "put_file", "delete"):
         with pytest.raises(PathEscapeError):
             _ops(ws, "link.txt")[name]()
     assert (tree.root / "link.txt").is_symlink()
@@ -702,6 +703,20 @@ def test_modify_needs_an_existing_file_and_creates_no_parents(tree: Tree) -> Non
     with pytest.raises(FileNotFoundError):
         tree.ws.write_text("nodir/f.txt", "x\n", create=False)
     assert list(tree.root.iterdir()) == []
+
+
+def test_put_file_creates_or_replaces_and_makes_no_folders(tree: Tree) -> None:
+    path = tree.root / "lock.json"
+    tree.ws.put_file("lock.json", b"\x00one")
+    assert path.read_bytes() == b"\x00one"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    os.chmod(path, 0o600)
+    tree.ws.put_file("lock.json", b"two")
+    assert path.read_bytes() == b"two"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    with pytest.raises(FileNotFoundError):
+        tree.ws.put_file("nodir/lock.json", b"x")
+    assert [p.name for p in tree.root.iterdir()] == ["lock.json"]
 
 
 def test_modify_returns_a_unified_diff_and_keeps_the_mode(tree: Tree) -> None:

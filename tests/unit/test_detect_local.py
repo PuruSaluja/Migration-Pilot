@@ -71,6 +71,19 @@ def test_a_symlink_is_listed_but_never_read_or_followed(tmp_path: Path) -> None:
     assert tree.snapshot().entries["link.txt"].mode == "120000"
 
 
+def test_bytes_are_read_as_they_are_up_to_a_limit(tmp_path: Path) -> None:
+    (tmp_path / "f.tgz").write_bytes(b"\x00\xff12")
+    (tmp_path / "link").symlink_to("f.tgz")
+    write(tmp_path, {"node_modules/x": "x"})
+    tree = open_local_tree(tmp_path)
+    assert tree.read_bytes("f.tgz", 4) == b"\x00\xff12"
+    assert tree.read_bytes("f.tgz", 3) is None
+    for path in ("link", "missing", "node_modules/x", "../x"):
+        assert tree.read_bytes(path, 100) is None
+    (tmp_path / "f.tgz").unlink()
+    assert tree.read_bytes("f.tgz", 4) is None
+
+
 def test_a_package_json_that_is_a_symlink_reads_as_none(tmp_path: Path) -> None:
     other = tmp_path / "other.json"
     other.write_text("{}")

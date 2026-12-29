@@ -69,6 +69,15 @@ class LocalTree:
             return None
         return None if "\x00" in text else text
 
+    def read_bytes(self, rel_path: str, max_bytes: int) -> bytes | None:
+        entry = self._snapshot.entries.get(rel_path)
+        if entry is None or entry.mode not in _REGULAR:
+            return None
+        try:
+            return self._workspace.read_blob(rel_path, max_bytes=max_bytes).data
+        except (PathEscapeError, OSError):
+            return None
+
 
 def open_local_tree(path: Path) -> LocalTree:
     """Walk `path` once and return a reader over it. Raises `InputError` (exit 2) for a path

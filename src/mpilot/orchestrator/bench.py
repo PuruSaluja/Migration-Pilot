@@ -35,8 +35,9 @@ from mpilot.models.artifacts import ArtifactRules
 from mpilot.models.domain import EnvProfile, Run, RunRequest
 from mpilot.models.state import Checkpoint
 from mpilot.sandbox.base import ResourceLimits, Sandbox, SandboxDriver, SandboxSpec
-from mpilot.sandbox.cache import cache_key
+from mpilot.sandbox.cache import cache_key, remove_tree
 from mpilot.sandbox.disk import GIB
+from mpilot.sandbox.driver import FETCH_DIR_PREFIX
 from mpilot.sandbox.workspace import HostWorkspace
 from mpilot.vcs.base import SnapshotInfo
 from mpilot.vcs.intake import IntakeResult, intake
@@ -98,6 +99,12 @@ class RunBench:
 
     async def reap(self) -> None:
         await self.host.sandboxes.reap(self.run_id)
+        await in_thread(self._forget_fetches)
+
+    def _forget_fetches(self) -> None:
+        """What an interrupted fetch left: its container is gone now."""
+        for path in self.run_dir.glob(f"{FETCH_DIR_PREFIX}*"):
+            remove_tree(path)
 
     async def restore(self, cp: Checkpoint) -> None:
         if (cp.paused_at_state or cp.status) is RunStatus.INIT:

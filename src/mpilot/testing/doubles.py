@@ -307,6 +307,10 @@ class DictTree:
     def read_text(self, rel_path: str) -> str | None:
         return self.files.get(rel_path)
 
+    def read_bytes(self, rel_path: str, max_bytes: int) -> bytes | None:
+        text = self.files.get(rel_path)
+        return None if text is None or len(text.encode()) > max_bytes else text.encode()
+
 
 @dataclass(frozen=True)
 class ConstantCheck:

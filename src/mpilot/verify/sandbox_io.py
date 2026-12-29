@@ -2,9 +2,9 @@
 the coverage run.
 
 Files are read while the sandbox is frozen, size-capped and link-refused, and removed inside
-the sandbox, so the host writes nothing to the workspace. Repository code decides what is at
-those paths (a directory, a file without permissions), so whatever cannot be read is one
-error, `UnreadableError`, that callers record.
+the sandbox. The only thing the host writes to the workspace is a lockfile (`put`). Repository
+code decides what is at those paths (a directory, a file without permissions), so whatever
+cannot be read is one error, `UnreadableError`, that callers record.
 """
 
 from __future__ import annotations
@@ -52,6 +52,14 @@ async def walk(sb: Sandbox, ws: Workspace, rules: ArtifactRules) -> TreeSnapshot
     """`Workspace.walk_tree`, frozen and off the event loop. Raises `UnreadableError`."""
     try:
         return await _while_frozen(sb, lambda: ws.walk_tree(rules))
+    except FileNotFoundError as exc:
+        raise UnreadableError(str(exc)) from exc
+
+
+async def put(sb: Sandbox, ws: Workspace, name: str, data: bytes) -> None:
+    """`Workspace.put_file`, frozen and off the event loop. Raises `UnreadableError`."""
+    try:
+        await _while_frozen(sb, lambda: ws.put_file(name, data))
     except FileNotFoundError as exc:
         raise UnreadableError(str(exc)) from exc
 

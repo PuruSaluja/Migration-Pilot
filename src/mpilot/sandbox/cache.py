@@ -13,7 +13,8 @@ work container does can reach the cache. The package managers are pointed at `/c
 command cannot move them).
 
 What the cache is trusted for. An install container runs package install scripts and writes
-the cache, so a later run that reads a run cache reads what that script left. The package
+the cache, so a later run that reads a run cache reads what that script left (not with npm,
+where no script runs in the fetch: `verify/install.py`). The package
 managers check content hashes when they read (npm's cacache, the pnpm store) but pip's HTTP
 cache is not checked against anything unless the lockfile carries hashes. That is why final
 verification never uses a run cache (§9.3, §9.5): it uses `CacheMode.FRESH`, or later (P3-13)
@@ -189,7 +190,7 @@ class CacheStore:
             return
         if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
             raise CacheError(f"not a real directory: {path}")
-        shutil.rmtree(path, onexc=_make_writable_and_retry)
+        remove_tree(path)
 
     def sweep_fresh(self, run_id: str) -> int:
         """Remove every fresh cache of `run_id` (a crashed or finished run); return how many."""
@@ -209,6 +210,11 @@ class CacheStore:
                 self.remove_fresh(entry)
                 removed += 1
         return removed
+
+
+def remove_tree(path: Path) -> None:
+    """Delete a folder a container wrote to. Links in it are removed, never followed."""
+    shutil.rmtree(path, onexc=_make_writable_and_retry)
 
 
 def _make_writable_and_retry(func: Callable[[str], Any], path: str, exc: BaseException) -> None:

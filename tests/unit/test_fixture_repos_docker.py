@@ -1,8 +1,8 @@
 """P2-16 (FR-4): each offline fixture behaves as labelled in the real sandbox.
 
-Detected commands only: install in the install container (through the egress proxy, with a
-resolver that answers addresses nothing connects to, so no registry can be reached), then
-build, typecheck and three JUnit test runs in the work container, which has no network.
+Detected commands only: install (its network part through the egress proxy, with a resolver
+that answers addresses nothing connects to, so no registry can be reached), then build,
+typecheck and three JUnit test runs in the work container, which has no network.
 Needs `scripts/fetch-fixture-deps.py` to have been run once.
 """
 
@@ -17,7 +17,7 @@ from docker_helpers import NONE, Runner, client, make_spec, run, run_id  # noqa:
 from fixture_repos import FIXTURES, materialize
 
 from mpilot.config import SandboxSettings
-from mpilot.core.types import NetworkMode, RunId
+from mpilot.core.types import RunId
 from mpilot.detect.env import detect_env
 from mpilot.detect.local import open_local_tree
 from mpilot.models.domain import Ecosystem
@@ -25,6 +25,8 @@ from mpilot.sandbox import images as im
 from mpilot.sandbox.cache import cache_key
 from mpilot.sandbox.driver import DockerDriver, DockerSandbox
 from mpilot.sandbox.network import EgressProxyManager, EgressSetup
+from mpilot.sandbox.workspace import HostWorkspace
+from mpilot.verify.install import install
 from mpilot.verify.junit import parse_junit
 from mpilot.verify.results import CaseOutcome
 from mpilot.verify.results import Runner as ResultRunner
@@ -71,11 +73,12 @@ def test_the_fixture_behaves_as_labelled(
     box = run(driver.create(spec))
     assert isinstance(box, DockerSandbox)
 
-    def sh(cmd: str, network: NetworkMode = NONE, exec_env: Any = None) -> Any:
-        return run(box.exec(["sh", "-c", cmd], network=network, timeout_s=300, env=exec_env))
+    def sh(cmd: str, exec_env: Any = None) -> Any:
+        return run(box.exec(["sh", "-c", cmd], network=NONE, timeout_s=300, env=exec_env))
 
     try:
-        installed = sh(env.profile.install_cmd, NetworkMode.REGISTRY)
+        host = HostWorkspace(repo, sandbox=box)
+        installed = run(install(box, host, env, open_local_tree(repo)))
         assert installed.exit_code == 0, installed
         assert box.last_egress is not None
         asked = {e.target for e in box.last_egress.events if e.event != "ready"}

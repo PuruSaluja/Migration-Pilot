@@ -565,7 +565,7 @@ def test_an_overridden_command_with_no_summary_has_no_result() -> None:
 def test_nothing_else_runs_after_a_failed_install() -> None:
     b, box = baseline_of(NODE_REPO, {"npm ci": lambda _: done(1, "ERESOLVE")})
     assert b.red_stage is VerifyStage.INSTALL
-    assert [c for c, _, _ in box.commands] == ["npm ci"]
+    assert [c.rpartition("; ")[2] for c, _, _ in box.commands] == ["npm ci"]
 
 
 def test_the_test_count_is_the_highest_of_the_runs() -> None:

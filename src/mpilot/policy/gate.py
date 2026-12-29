@@ -59,6 +59,10 @@ class TreeReader(Protocol):
         never as "nothing to check"."""
         ...
 
+    def read_bytes(self, rel_path: str, max_bytes: int) -> bytes | None:
+        """A regular file of at most `max_bytes` as it is, or None."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class GateInput:

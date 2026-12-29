@@ -658,6 +658,20 @@ def test_leftovers_are_reaped_first(world: World) -> None:
     assert world.sandboxes.asked == ["reap", "create"]
 
 
+def test_what_an_interrupted_fetch_left_is_removed(world: World, tmp_path: Path) -> None:
+    run_id = world.start()
+    bench = RunBench(world.host(), world.store.get_run(run_id))
+    folder = bench.run_dir / "fetch-0123456789ab"
+    (folder / "sub").mkdir(parents=True)
+    (tmp_path / "kept").write_text("x")
+    (folder / "sub" / "link").symlink_to(tmp_path / "kept")
+    (folder / "sub").chmod(0o500)
+    (bench.run_dir / "workspace").mkdir()
+    go(bench.reap())
+    assert [p.name for p in bench.run_dir.iterdir()] == ["workspace"]
+    assert (tmp_path / "kept").read_text() == "x"
+
+
 def test_what_a_failed_creation_left_is_removed(world: World) -> None:
     world.sandboxes.goes_wrong = "fails"
     run_id = world.start()

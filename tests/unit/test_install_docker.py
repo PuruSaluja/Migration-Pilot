@@ -92,7 +92,7 @@ def refs() -> dict[str, str]:
     try:
         out = {}
         for spec in im.image_specs():
-            if spec.key in ("proxy:1", "python:3.12", "node:22"):
+            if spec.key in ("proxy:1", "python:3.12", "node:18", "node:22"):
                 im.build_image(spec)
                 out[spec.key] = im.resolve_image_ref(c, spec.tag)
         return out

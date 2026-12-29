@@ -149,6 +149,14 @@ class ExecResult(_Frozen):
         return self
 
 
+class FetchResult(_Frozen):
+    """What `Sandbox.fetch` brought back."""
+
+    result: ExecResult
+    files: Mapping[str, bytes] = Field(default_factory=dict)  # of `take`, those that exist
+    denied: tuple[str, ...] = ()  # hosts the command asked for and did not get
+
+
 class FreezeMechanism(StrEnum):
     """How `frozen()` stops the workspace's containers (§9.5). P2-03 records which works."""
 
@@ -203,6 +211,26 @@ class Sandbox(Protocol):
         touching files) or after `destroy`, and if the sandbox itself is broken. `exec` and
         `frozen()` never overlap: the orchestrator runs one tool call at a time, and `frozen()`
         raises if a command is still running, so a KILL_ALL freeze never kills a command.
+        """
+        ...
+
+    async def fetch(
+        self,
+        argv: Sequence[str],
+        *,
+        files: Mapping[str, FileBlob],
+        hosts: frozenset[str],
+        take: Sequence[str] = (),
+        timeout_s: int,
+    ) -> FetchResult:
+        """Download packages, the only command with a network (§9.3 Fetch).
+
+        Runs `argv` in a fresh container that does not mount the workspace: its `/workspace`
+        is a new folder with `files`, which come from the mirror. The package cache is
+        writable. It reaches only those `hosts` that the configured allowlist has too. The
+        caller makes sure that `argv` runs no code of the repository or of a package.
+        `take` names files to bring back (regular ones; the rest of the folder is removed).
+        Raises as `exec` does, and ValueError if none of `hosts` is allowed.
         """
         ...
 
@@ -281,6 +309,11 @@ class Workspace(Protocol):
         """`create=True`: the file must not exist (create_file). `create=False`: it must be
         an existing regular file (str_replace). Parent directories are created only with
         `create=True`, and never through a symlink."""
+        ...
+
+    def put_file(self, rel: str, data: bytes) -> None:
+        """Create or replace one regular file in an existing folder with content the host
+        has (a fetched lockfile, which is too long to diff). A link is refused."""
         ...
 
     def delete(self, rel: str) -> FileDiff:
