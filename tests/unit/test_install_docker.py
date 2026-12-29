@@ -23,6 +23,7 @@ from mpilot.config import SandboxSettings
 from mpilot.core import spawn
 from mpilot.core.types import NetworkMode, RunId, new_run_id
 from mpilot.sandbox import images as im
+from mpilot.sandbox.base import ExecResult
 from mpilot.sandbox.cache import cache_key
 from mpilot.sandbox.driver import LABEL_RUN, DockerDriver, DockerSandbox
 from mpilot.sandbox.labels import LABEL_ROLE
@@ -438,6 +439,70 @@ def test_destroy_removes_the_run_network(
     with pytest.raises(NotFound):
         client.api.inspect_network(net.id)
     assert of_run(client, run_id) == []
+
+
+def test_destroy_leaves_another_sandbox_of_the_run_alone(
+    client: docker.DockerClient,
+    refs: dict[str, str],
+    tmp_path: Path,
+    run_id: RunId,
+    run: Runner,
+) -> None:
+    """A driver that lost its lease removes its own sandbox while the one that took over
+    installs."""
+    driver = driver_for(client, refs, tmp_path)
+    boxes = []
+    for name in ("old", "new"):
+        (tmp_path / name).mkdir()
+        spec = make_spec(run_id, refs["python:3.12"], tmp_path / name, cache_key=KEY)
+        boxes.append(run(driver.create(spec)))
+    old, new = boxes
+
+    async def scenario() -> int:
+        await old.exec(["true"], network=REGISTRY, timeout_s=60)  # it has a network
+        installing = asyncio.create_task(new.exec(["sleep", "15"], network=REGISTRY, timeout_s=60))
+        for _ in range(300):
+            if of_run(client, run_id, "install"):
+                break
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(1)
+        await old.destroy()
+        result: ExecResult = await installing
+        return result.exit_code
+
+    assert run(scenario()) == 0
+    run(new.destroy())
+    assert of_run(client, run_id) == []
+    assert networks_of(client, run_id) == []
+
+
+def test_destroy_removes_containers_of_its_network_that_do_not_run(
+    client: docker.DockerClient,
+    refs: dict[str, str],
+    tmp_path: Path,
+    run_id: RunId,
+    workspace: Path,
+    run: Runner,
+) -> None:
+    """What a failed cleanup can leave: an install never started, a proxy that has stopped."""
+    spec = make_spec(run_id, refs["python:3.12"], workspace, cache_key=KEY)
+    sandbox = run(driver_for(client, refs, tmp_path).create(spec))
+    run(sandbox.exec(["true"], network=REGISTRY, timeout_s=60))
+    [net] = networks_of(client, run_id)
+    for role, started in (("install", False), ("proxy", True)):
+        left = client.containers.create(
+            refs["python:3.12"],
+            ["true"],
+            labels={LABEL_RUN: run_id, LABEL_ROLE: role},
+            network=net.name,
+        )
+        if started:
+            left.start()
+            left.wait(timeout=30)
+    assert {c.status for c in of_run(client, run_id)} >= {"created", "exited"}
+    run(sandbox.destroy())
+    assert of_run(client, run_id) == []
+    assert networks_of(client, run_id) == []
 
 
 def test_the_network_is_removed_after_a_failed_install_too(

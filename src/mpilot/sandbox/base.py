@@ -250,7 +250,8 @@ class SandboxDriver(Protocol):
         """Remove every container and network labelled with `run_id`, verify they are gone,
         and return how many objects were removed. After a crash the old process's containers
         may still run with the workspace mounted, so resume calls this before any `Workspace`
-        access (§10.1, §9.5). Idempotent."""
+        access (§10.1, §9.5). Idempotent. Once cancelled it removes nothing more: the run may
+        then be another process's."""
         ...
 
 

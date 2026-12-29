@@ -131,19 +131,23 @@ def _real_dir(path: Path, what: str) -> None:
 
 
 class CacheStore:
-    """The cache directories under one root. Creates and removes them; never reads their files."""
+    """The cache directories under one root. Creates and removes them; never reads their files.
+    The root itself is created with the first cache in it, not before: a driver is built before
+    it is known whether `runs/` may be written to at all."""
 
     def __init__(self, root: Path) -> None:
         if not root.is_absolute():
             raise CacheError(f"the cache root must be an absolute path: {root}")
+        self._root = root
+
+    def _make_root(self) -> None:
         try:
-            _make_dir(root)  # the parent (`runs/`) must already exist
+            _make_dir(self._root)  # the parent (`runs/`) must already exist
         except FileNotFoundError:
             raise CacheError(
-                f"the parent of the cache root does not exist: {root.parent}"
+                f"the parent of the cache root does not exist: {self._root.parent}"
             ) from None
-        _real_dir(root, "the cache root")
-        self._root = root
+        _real_dir(self._root, "the cache root")
 
     @property
     def root(self) -> Path:
@@ -152,6 +156,7 @@ class CacheStore:
     def run_dir(self, key: str) -> Path:
         """The run cache for `key`, created if it is missing."""
         check_key(key)
+        self._make_root()
         path = self._root / key
         _make_dir(path)
         _real_dir(path, "the run cache")
@@ -161,6 +166,7 @@ class CacheStore:
         """A new, empty, unshared cache directory for one sandbox of `run_id`."""
         if not _RUN_ID.fullmatch(run_id):
             raise CacheError(f"not a usable run id: {run_id!r}")
+        self._make_root()
         parent = self._root / FRESH_DIR
         _make_dir(parent)
         _real_dir(parent, "the fresh-cache directory")
@@ -189,6 +195,10 @@ class CacheStore:
         """Remove every fresh cache of `run_id` (a crashed or finished run); return how many."""
         if not _RUN_ID.fullmatch(run_id):
             raise CacheError(f"not a usable run id: {run_id!r}")
+        try:
+            _real_dir(self._root, "the cache root")
+        except FileNotFoundError:
+            return 0  # no cache was ever made
         parent = self._root / FRESH_DIR
         if not parent.is_dir() or parent.is_symlink():
             return 0

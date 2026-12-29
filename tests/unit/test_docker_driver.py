@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import docker
 import pytest
@@ -646,6 +648,96 @@ def test_reap_removes_a_running_container_that_a_command_is_using(
 
     assert run(scenario()) == 1
     assert client.containers.list(all=True, filters={"label": f"{LABEL_RUN}={run_id}"}) == []
+
+
+class SlowListing:
+    """`client.api` whose container listing waits for a gate, as a hanging daemon's does."""
+
+    def __init__(self, real: Any) -> None:
+        self._real = real
+        self.asked, self.gate, self.answered = (threading.Event() for _ in range(3))
+
+    def containers(self, **kwargs: Any) -> Any:
+        self.asked.set()
+        assert self.gate.wait(30)
+        try:
+            return self._real.containers(**kwargs)
+        finally:
+            self.answered.set()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+@pytest.mark.docker
+def test_a_cancelled_reap_removes_nothing_more(
+    client: docker.DockerClient,
+    driver: DockerDriver,
+    run_id: RunId,
+    image: str,
+    workspace: Path,
+    run: Runner,
+) -> None:
+    """Its thread cannot be stopped. By the time the daemon answers it, another process may
+    drive the run, and what is listed then is that process's."""
+    api = SlowListing(client.api)
+    slow = SimpleNamespace(api=api, containers=client.containers, networks=client.networks)
+
+    async def scenario() -> bool:
+        reaping = asyncio.create_task(DockerDriver(cast(Any, slow)).reap(run_id))
+        await asyncio.to_thread(api.asked.wait, 30)
+        reaping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reaping
+        successor = await driver.create(make_spec(run_id, image, workspace))
+        api.gate.set()
+        await asyncio.to_thread(api.answered.wait, 30)
+        await asyncio.sleep(1)
+        alive = await successor.exec(["true"], network=NONE, timeout_s=30)
+        return alive.exit_code == 0
+
+    assert run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("stopped_at", "removed"),
+    [("containers", []), ("networks", ["container"]), ("remove_network", ["container", "network"])],
+)
+def test_a_reap_told_to_stop_does_nothing_after(
+    tmp_path: Path, stopped_at: str, removed: list[str]
+) -> None:
+    """At each point where the daemon may answer late (a stub: no Docker needed)."""
+    stop, done = threading.Event(), []
+
+    def reached(what: str) -> None:
+        if what == stopped_at:
+            stop.set()
+
+    class Api:
+        def containers(self, **_: Any) -> Any:
+            reached("containers")
+            return [{"Id": "c"}]
+
+        def networks(self, **_: Any) -> Any:
+            reached("networks")
+            return [{"Id": "n"}]
+
+        def remove_container(self, *_: Any, **__: Any) -> None:
+            done.append("container")
+
+        def remove_network(self, *_: Any) -> None:
+            done.append("network")
+            reached("remove_network")
+
+    fake = cast(Any, SimpleNamespace(api=Api()))
+    driver = DockerDriver(fake, cache_root=tmp_path / "cache", uid=1000, gid=1000)
+    store = driver._cache_store
+    assert store is not None
+    fresh = store.fresh_dir("run-1")
+    with pytest.raises(RuntimeError, match="given up"):
+        driver._reap(RunId("run-1"), stop)
+    assert done == removed
+    assert fresh.exists()
 
 
 # ---------------------------------------------------------------- not yet built

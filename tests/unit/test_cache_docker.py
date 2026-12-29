@@ -211,7 +211,7 @@ def test_a_malformed_key_is_refused_before_anything_is_created(
     assert not [
         c for c in client.containers.list(all=True) if c.labels.get("mpilot.run_id") == str(run_id)
     ]
-    assert list(cache_root.iterdir()) == []
+    assert not cache_root.exists()
 
 
 def test_a_driver_without_a_cache_root_mounts_no_cache(
@@ -239,7 +239,7 @@ def test_a_hash_verified_cache_is_not_built_yet_and_nothing_is_created(
     spec = spec.model_copy(update={"cache": CacheMode.HASH_VERIFIED})
     with pytest.raises(NotImplementedError, match="P3-13"):
         run(driver.create(spec))
-    assert list(cache_root.iterdir()) == []
+    assert not cache_root.exists()
 
 
 # --- fresh caches -----------------------------------------------------------------------------

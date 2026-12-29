@@ -973,10 +973,11 @@ class DockerSandbox:
     # -- destroy
 
     def _remove_run_network(self, network: str) -> None:
-        """Remove what is left on the run's network (an install or proxy whose cleanup failed),
-        then the network itself; verified gone."""
+        """Remove what is left on this sandbox's network (an install or proxy whose cleanup
+        failed), then the network itself; verified gone. Only on *this* network: the run may
+        have another sandbox, or be another process's by now."""
         api = self._client.api
-        flt = {"label": [f"{LABEL_RUN}={self._run_id}"]}
+        flt = {"label": [f"{LABEL_RUN}={self._run_id}"], "network": [network]}
         for found in api.containers(all=True, filters=flt):
             if found.get("Labels", {}).get(LABEL_ROLE) in (ROLE_INSTALL, ROLE_PROXY):
                 _force_remove(api, found["Id"])
@@ -1406,19 +1407,35 @@ class DockerDriver:
             raise
 
     async def reap(self, run_id: RunId) -> int:
-        return await asyncio.to_thread(self._reap, run_id)
+        stop = threading.Event()
+        try:
+            return await asyncio.to_thread(self._reap, run_id, stop)
+        except asyncio.CancelledError:
+            stop.set()
+            raise
 
-    def _reap(self, run_id: RunId) -> int:
+    def _reap(self, run_id: RunId, stop: threading.Event) -> int:
+        """`stop`: the caller gave up. The thread runs on, but the run may be another process's
+        from then on, so nothing more is removed. Asked after every listing (what is on a list
+        made before `stop` was there before too) and before every removal."""
         api = self._client.api
         flt = {"label": [f"{LABEL_RUN}={run_id}"]}
         removed = 0
+
+        def check() -> None:
+            if stop.is_set():
+                raise RuntimeError(f"reaping run {run_id} was given up")
+
         for found in api.containers(all=True, filters=flt, quiet=True):
+            check()
             _force_remove(api, found["Id"])
             removed += 1
         for net in api.networks(filters=flt):
+            check()
             with contextlib.suppress(NotFound):
                 api.remove_network(net["Id"])
             removed += 1
+        check()
         if self._cache_store is not None:
             self._cache_store.sweep_fresh(str(run_id))  # a crashed run's fresh caches
         leftovers = api.containers(all=True, filters=flt, quiet=True) + api.networks(filters=flt)

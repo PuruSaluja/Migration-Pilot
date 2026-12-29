@@ -118,27 +118,39 @@ def test_the_work_container_mounts_read_only_and_the_install_container_read_writ
 
 @pytest.fixture
 def store(tmp_path: Path) -> CacheStore:
+    (tmp_path / "cache").mkdir()  # as after a first cache: the tests plant things in it
     return CacheStore(tmp_path / "cache")
 
 
-def test_the_root_is_created_inside_an_existing_parent(tmp_path: Path) -> None:
+def test_the_root_is_created_on_first_use(tmp_path: Path) -> None:
+    """Not with the store: `runs/` is checked only after a driver has been built (P3-05c)."""
     store = CacheStore(tmp_path / "cache")
+    assert store.sweep_fresh("run-1") == 0
+    assert not store.root.exists()
+    store.run_dir(cache_key("node", LOCK))
     assert store.root.is_dir()
-    CacheStore(tmp_path / "cache")  # again: fine
+    CacheStore(tmp_path / "cache").fresh_dir("run-1")  # again: fine
 
 
 def test_the_root_must_be_absolute_a_real_directory_with_a_parent(tmp_path: Path) -> None:
     with pytest.raises(CacheError, match="absolute"):
         CacheStore(Path("cache"))
-    with pytest.raises(CacheError, match="parent"):
-        CacheStore(tmp_path / "missing" / "cache")
     (tmp_path / "elsewhere").mkdir()
     (tmp_path / "link").symlink_to(tmp_path / "elsewhere")
-    with pytest.raises(CacheError, match="symlink"):
-        CacheStore(tmp_path / "link")
     (tmp_path / "file").write_text("x")
-    with pytest.raises(CacheError, match="not a directory"):
-        CacheStore(tmp_path / "file")
+    for name, problem in (
+        ("missing/cache", "parent"),
+        ("link", "symlink"),
+        ("file", "not a directory"),
+    ):
+        store = CacheStore(tmp_path / name)
+        with pytest.raises(CacheError, match=problem):
+            store.run_dir(cache_key("node", LOCK))
+        with pytest.raises(CacheError, match=problem):
+            store.fresh_dir("run-1")
+    with pytest.raises(CacheError, match="symlink"):
+        CacheStore(tmp_path / "link").sweep_fresh("run-1")
+    assert list((tmp_path / "elsewhere").iterdir()) == []
 
 
 def test_a_run_cache_is_one_directory_per_key_and_is_reused(store: CacheStore) -> None:
