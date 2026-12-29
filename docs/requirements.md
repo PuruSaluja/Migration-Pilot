@@ -55,7 +55,6 @@ Before pinning, re-check every version and API at build time (SPEC Appendix A).
 | `pyyaml` | `codemods/registry.yaml`, `bench/suites/v1.yaml`, CI-config parsing |
 | `packaging` | PEP 440 version specifiers for `requires-python` (Python env detection, P2-11) |
 | `httpx` | Registry/changelog fetches (knowledge layer) |
-| `pathspec` | gitignore matching for the host walk's artifact rules (§9.5 Diff; P2-01) |
 
 **Dev**
 

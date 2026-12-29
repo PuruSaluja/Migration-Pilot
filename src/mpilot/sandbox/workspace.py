@@ -40,8 +40,6 @@ from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Final
 
-import pathspec
-
 from mpilot.core.errors import ExportIntegrityError, PathEscapeError
 from mpilot.models.artifacts import (
     ArtifactRules,
@@ -57,6 +55,7 @@ from mpilot.models.artifacts import (
     check_rel_path,
 )
 from mpilot.sandbox.base import Sandbox
+from mpilot.sandbox.ignore import IgnoreFile
 
 #: Old content above this size is not diffed: the edit still happens, `FileDiff.unified` is "".
 DIFF_MAX_BYTES = 8 << 20
@@ -321,19 +320,6 @@ def unified_diff(rel: str, old: bytes | None, new: bytes | None) -> str:
 # ---------------------------------------------------------------- exclusions (§9.5 Diff)
 
 
-def _compile(lines: Sequence[str]) -> pathspec.GitIgnoreSpec:
-    """One .gitignore file's patterns. Lines git can't parse are skipped, as git skips them
-    (skipping can only leave more in the diff, never less)."""
-    valid: list[str] = []
-    for line in lines:
-        try:
-            pathspec.GitIgnoreSpec.from_lines([line])
-        except ValueError:
-            continue
-        valid.append(line)
-    return pathspec.GitIgnoreSpec.from_lines(valid)
-
-
 class _Exclusions:
     """Decides which untracked paths a walk leaves out, from `ArtifactRules` only.
 
@@ -355,7 +341,7 @@ class _Exclusions:
                 except ValueError as exc:
                     raise ValueError(f"gitignore base {base!r}: {exc}") from None
             by_dir.setdefault(base, []).append(line)
-        self._specs = {base: _compile(lines) for base, lines in by_dir.items()}
+        self._specs = {base: IgnoreFile(lines) for base, lines in by_dir.items()}
         self._fixed = rules.fixed_dirs
         self._tracked = rules.tracked
         self._tracked_dirs = {
@@ -371,9 +357,9 @@ class _Exclusions:
             spec = self._specs.get("/".join(parts[:i]))
             if spec is None:
                 continue
-            include = spec.check_file("/".join(parts[i:]) + ("/" if is_dir else "")).include
-            if include is not None:
-                return include
+            left_out = spec.check("/".join(parts[i:]), is_dir=is_dir)
+            if left_out is not None:
+                return left_out
         return False
 
     def descend(self, path: str) -> bool:

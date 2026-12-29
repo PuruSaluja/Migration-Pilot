@@ -27,7 +27,6 @@ dependencies = [
     "pyyaml",
     "httpx",
     "jsonschema>=4.26.0",
-    "pathspec>=1.1",
     "packaging>=24",
 ]
 
