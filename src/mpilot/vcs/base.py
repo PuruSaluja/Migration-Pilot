@@ -59,6 +59,29 @@ def attempt_ref(n: int) -> str:
     return f"refs/mpilot/attempt/{n}"
 
 
+_ATTEMPT_REF = re.compile(r"refs/mpilot/attempt/[1-9][0-9]*")
+
+
+def phase_rank(ref: str) -> int:
+    """The commit a snapshot ends up in, in order: 0 the bump, 1 the codemods, 2 the manual
+    fixes (an attempt). `ValueError` for anything that is not a snapshot ref."""
+    phases = [phase_ref(state) for state in PHASE_SNAPSHOT_STATES]
+    if ref in phases:
+        return phases.index(ref)
+    if _ATTEMPT_REF.fullmatch(ref):
+        return len(phases)
+    raise ValueError(f"not a snapshot ref: {ref!r}")
+
+
+def check_phase_refs(refs: Sequence[str]) -> None:
+    """At least one snapshot, at most one per phase, in phase order."""
+    ranks = [phase_rank(ref) for ref in refs]
+    if not ranks:
+        raise ValueError("no snapshots to commit")
+    if ranks != sorted(set(ranks)):
+        raise ValueError(f"not one snapshot per phase, in order: {list(refs)}")
+
+
 class _Frozen(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -250,7 +273,9 @@ class Mirror(Protocol):
     def snapshot(self, ref: str, ws: Workspace, rules: ArtifactRules) -> SnapshotInfo:
         """Walk the workspace (caller holds `Sandbox.frozen()`), store every blob, and point
         `ref` at a commit of exactly that tree. Phase refs at BUMPED and CODEMODS_APPLIED,
-        attempt refs at the end of each attempt (§9.5, §10.1)."""
+        attempt refs at the end of each attempt (§9.5, §10.1). The submodules of the base
+        commit, which no walk sees, are carried over. Raises `SnapshotError` for a workspace
+        no commit can hold; `ref` is then left as it was."""
         ...
 
     def resolve(self, ref: str) -> str:
@@ -272,5 +297,7 @@ class Mirror(Protocol):
 
     def build_phase_commits(self, refs: Sequence[str]) -> str:
         """At INTEGRITY_CHECK: one commit per phase, each the diff between consecutive
-        snapshots (base -> bump -> codemods -> manual fixes). Returns the head commit."""
+        snapshots (base -> bump -> codemods -> manual fixes); a phase that changed nothing has
+        none. `refs` as `check_phase_refs` says. Returns the head commit (`base_sha` if
+        nothing changed), and the same one for the same snapshots."""
         ...

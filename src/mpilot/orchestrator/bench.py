@@ -31,14 +31,16 @@ from mpilot.core.types import RunId, RunStatus
 from mpilot.detect.env import EnvDetection, ImageRef, detect_env
 from mpilot.knowledge.base import DetectOverrides, RegistryClient
 from mpilot.knowledge.fetch import Fetcher
+from mpilot.models.artifacts import ArtifactRules
 from mpilot.models.domain import EnvProfile, Run, RunRequest
 from mpilot.models.state import Checkpoint
 from mpilot.sandbox.base import ResourceLimits, Sandbox, SandboxDriver, SandboxSpec
 from mpilot.sandbox.cache import cache_key
 from mpilot.sandbox.disk import GIB
 from mpilot.sandbox.workspace import HostWorkspace
+from mpilot.vcs.base import SnapshotInfo
 from mpilot.vcs.intake import IntakeResult, intake
-from mpilot.vcs.mirror import GitTreeReader, HostMirror
+from mpilot.vcs.mirror import GitTreeReader, HostMirror, artifact_dirs
 
 
 async def in_thread[T](work: Callable[[], T]) -> T:
@@ -160,6 +162,20 @@ class RunBench:
         workspace = self._host_view(None)
         workspace.clear()  # a `.git` too, which `replace_tree` would leave
         workspace.replace_tree(files)
+
+    async def snapshot(self, ref: str) -> SnapshotInfo:
+        """Record the workspace as it is now under `ref` (`phase_ref`, `attempt_ref`). The
+        sandbox stays frozen until the copy has ended, even if the caller is cancelled."""
+        if self._sandbox is None and self._creating:
+            raise MpilotError("a container that nobody can freeze may be using the workspace")
+        rules = await in_thread(self._rules)
+        workspace = self._host_view(self._sandbox)
+        frozen = contextlib.nullcontext() if self._sandbox is None else self._sandbox.frozen()
+        async with frozen:
+            return await in_thread(lambda: self.mirror.snapshot(ref, workspace, rules))
+
+    def _rules(self) -> ArtifactRules:
+        return self.mirror.artifact_rules(artifact_dirs(self.base_tree.paths()))
 
     # -- the environment
 

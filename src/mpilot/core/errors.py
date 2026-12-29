@@ -56,6 +56,12 @@ class PathEscapeError(MpilotError):
     is not a regular file or directory (§9.5, FR-10). The tool call is denied."""
 
 
+class SnapshotError(MpilotError):
+    """The workspace holds something a mirror commit cannot hold as it is (a file inside a
+    submodule, a name git does not accept, a file too large to push). Refused, never left out:
+    a file that is missing from the diff is one nobody judges (§9.5)."""
+
+
 class ExportIntegrityError(MpilotError, ValueError):
     """A workspace export does not match the digest the DB checkpoint recorded: the manifest was
     swapped, or a file in the export was added, removed or changed (FR-21, §9.5). A `ValueError`

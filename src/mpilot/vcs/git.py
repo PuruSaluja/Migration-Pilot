@@ -23,7 +23,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import cache
 from pathlib import Path
 from typing import IO, Final, Literal
@@ -48,6 +48,9 @@ _OPTIONS: Final = (
     "gc.auto=0",
     "maintenance.auto=false",
     "http.followRedirects=false",
+    # Names some other system would read as `.git` never enter a tree we write.
+    "core.protectHFS=true",
+    "core.protectNTFS=true",
 )
 _MAX_MESSAGE: Final = 500
 
@@ -124,20 +127,33 @@ def _home() -> Iterator[Path]:
         yield Path(name)
 
 
+#: The only variables a call may add: the index it writes, and who made a commit and when.
+_EXTRA_ENV: Final = frozenset(
+    {"GIT_INDEX_FILE"}
+    | {f"GIT_{who}_{what}" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL", "DATE")}
+)
+
+
 def git(
     *args: str,
     git_dir: Path | None = None,
     transport: Transport | None = None,
     timeout_s: float = TIMEOUT_S,
     should_stop: Callable[[], bool] | None = None,
+    stdin: bytes | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> bytes:
     """Run one git command and return its stdout. Raises `GitError` if it fails."""
+    extra = dict(env or {})
+    if not extra.keys() <= _EXTRA_ENV:
+        raise ValueError(f"not a variable git may be given: {sorted(extra.keys() - _EXTRA_ENV)}")
     argv = _argv(args, git_dir)
     with _home() as home:
         result = spawn.run(
             argv,
-            env=git_env(home, transport),
+            env={**extra, **git_env(home, transport)},
             cwd=home,
+            input_bytes=stdin,
             timeout_s=timeout_s,
             should_stop=should_stop,
         )

@@ -301,8 +301,7 @@ class ArtifactRules(ArtifactModel):
 
     #: (directory the .gitignore lives in, "" for the root; pattern), as read at base_sha.
     gitignore: tuple[tuple[str, str], ...] = ()
-    #: Fixed directory names: node_modules, .venv, and build output and caches named in the
-    #: EnvProfile.
+    #: Fixed directory names: installed packages, caches and build output (`artifact_dirs`).
     fixed_dirs: frozenset[str] = frozenset()
     #: Paths tracked at base_sha. Never excluded, even if a pattern matches them.
     tracked: frozenset[str] = frozenset()

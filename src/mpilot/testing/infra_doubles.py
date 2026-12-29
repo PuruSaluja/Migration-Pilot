@@ -133,6 +133,7 @@ from mpilot.vcs.base import (
     RepoInfo,
     RepoRef,
     SnapshotInfo,
+    check_phase_refs,
     is_mpilot_branch,
 )
 
@@ -414,8 +415,7 @@ class MemoryMirror:
         return WorkspaceDiff(base=base, target=target, target_digest=digest, files=changes)
 
     def build_phase_commits(self, refs: Sequence[str]) -> str:
-        if not refs:
-            raise ValueError("no snapshots to commit")
+        check_phase_refs(refs)
         return self.refs[refs[-1]]
 
 

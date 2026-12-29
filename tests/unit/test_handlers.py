@@ -56,8 +56,9 @@ from mpilot.sandbox.base import SandboxSpec
 from mpilot.sandbox.disk import GIB, RunsFilesystem
 from mpilot.sandbox.images import ImageError
 from mpilot.testing.infra_doubles import FakeDriver, FakeSandbox
-from mpilot.vcs.base import RepoRef
+from mpilot.vcs.base import RepoRef, attempt_ref, phase_ref
 from mpilot.vcs.intake import IntakeResult, intake
+from mpilot.vcs.mirror import HostMirror
 from mpilot.verify.sandbox_io import UnreadableError
 
 BUDGETS = d.Budgets(
@@ -724,6 +725,73 @@ def test_a_snapshot_is_restored_before_the_base_commit(world: World) -> None:
     go(bench.restore(last.model_copy(update=at)))
     workspace = world.runs / run_id / "workspace"
     assert [p.name for p in workspace.iterdir()] == ["only.txt"]
+
+
+async def with_a_sandbox(world: World, run_id: RunId) -> tuple[RunBench, FakeSandbox]:
+    run = world.store.get_run(run_id)
+    assert run.env is not None
+    bench = RunBench(world.host(), run)
+    await bench.sandbox(run.env)
+    return bench, world.sandboxes.boxes[-1]
+
+
+def test_a_snapshot_is_taken_while_the_sandbox_is_frozen(world: World) -> None:
+    run_id = world.start()
+    world.drive(run_id)
+    (world.runs / run_id / "workspace" / "new.js").write_text("x")
+
+    async def main() -> str:
+        bench, box = await with_a_sandbox(world, run_id)
+        info = await bench.snapshot(phase_ref(S.BUMPED))  # the workspace refuses unless frozen
+        assert box.is_frozen is False
+        diff = bench.mirror.diff(bench.mirror.base_sha, info.commit)
+        assert [f.path for f in diff.files] == ["new.js"]
+        return info.commit
+
+    commit_id = go(main())
+    bench = RunBench(world.host(), world.store.get_run(run_id))
+    assert bench.mirror.resolve(phase_ref(S.BUMPED)) == commit_id
+    assert go(bench.snapshot(attempt_ref(1))).ref == attempt_ref(1)  # no sandbox: none to freeze
+
+
+def test_no_snapshot_beside_a_container_nobody_can_freeze(world: World) -> None:
+    run_id = world.start()
+    world.drive(run_id)
+    bench = RunBench(world.host(), world.store.get_run(run_id))
+    bench._creating = True  # what a failed `create` leaves
+    with pytest.raises(MpilotError, match="freeze"):
+        go(bench.snapshot(attempt_ref(1)))
+
+
+def test_a_cancelled_snapshot_keeps_the_sandbox_frozen_until_it_ends(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = world.start()
+    world.drive(run_id)
+    began, let_go = threading.Event(), threading.Event()
+    frozen: list[bool] = []
+
+    async def main() -> None:
+        bench, box = await with_a_sandbox(world, run_id)
+
+        def slow(*args: Any) -> None:
+            began.set()
+            let_go.wait(10)
+            frozen.append(box.is_frozen)
+
+        monkeypatch.setattr(HostMirror, "snapshot", slow)
+        task = asyncio.create_task(bench.snapshot(attempt_ref(1)))
+        await asyncio.to_thread(began.wait, 10)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert box.is_frozen
+        let_go.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert frozen == [True]
+        assert not box.is_frozen
+
+    go(main())
 
 
 # ---------------------------------------------------------------- the parts

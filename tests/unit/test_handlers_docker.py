@@ -18,7 +18,7 @@ from fixture_repos import FIXTURES, Fixture, materialize
 from git_repos import commit, make_repo
 
 from mpilot.config import Config
-from mpilot.core.types import RunId, RunStatus
+from mpilot.core.types import NetworkMode, RunId, RunStatus
 from mpilot.knowledge.base import RegistryInfo
 from mpilot.models.domain import Baseline, Budgets, RunRequest, TestResult
 from mpilot.models.store import SqliteRunStore
@@ -29,6 +29,7 @@ from mpilot.sandbox import images as im
 from mpilot.sandbox.disk import RunsFilesystem
 from mpilot.sandbox.driver import LABEL_RUN
 from mpilot.testing.infra_doubles import StaticRegistry
+from mpilot.vcs.base import attempt_ref, phase_ref
 
 pytestmark = pytest.mark.docker
 
@@ -129,6 +130,10 @@ def ended(real: Real, run_id: RunId, fixture: Fixture) -> None:
     assert real.store.rows(run_id, TestResult) == baseline.runs
     assert len(baseline.runs) == 3
     assert real.left(run_id) == []
+    bench = real.driver(fixture)._open_bench(run)
+    info = asyncio.run(bench.snapshot(attempt_ref(1)))
+    # what the installs, builds and test runs left would otherwise be in the pull request
+    assert bench.mirror.diff(bench.mirror.base_sha, info.commit).files == []
 
 
 @pytest.mark.parametrize("name", sorted(FIXTURES))
@@ -161,3 +166,39 @@ def test_a_run_interrupted_in_its_baseline_is_finished_by_the_next_process(real:
     assert real.left(run_id) == []
     asyncio.run(real.driver(fixture).drive(run_id))
     ended(real, run_id, fixture)
+
+
+def test_a_snapshot_of_a_real_run_holds_the_change_and_nothing_else(real: Real) -> None:
+    """After a whole baseline (install, build, three test runs), with the sandbox alive."""
+    fixture = FIXTURES["node-green"]
+    run_id = real.start("node-green")
+    driver = real.driver(fixture)
+    asyncio.run(driver.drive(run_id))
+    run = real.store.get_run(run_id)
+    assert run.env is not None
+    env, bench = run.env, driver._open_bench(run)
+
+    async def main() -> None:
+        try:
+            sandbox, _ = await bench.sandbox(env)
+            hide = (
+                "git init -q . && git add -A && git -c user.name=x -c user.email=x@x commit -qm x"
+                " && echo 'module.exports = 1;' >> src/cart.js && ln -s src/cart.js link"
+                " && git update-index --skip-worktree src/cart.js && echo link > .git/info/exclude"
+                " && git status --porcelain"
+            )
+            done = await sandbox.exec(["sh", "-c", hide], network=NetworkMode.NONE, timeout_s=60)
+            assert (done.exit_code, done.stdout_tail) == (0, ""), done
+            info = await bench.snapshot(phase_ref(RunStatus.BUMPED))
+            again = await sandbox.exec(["true"], network=NetworkMode.NONE, timeout_s=30)
+            assert again.exit_code == 0  # thawed
+        finally:
+            await bench.close()
+        diff = bench.mirror.diff(bench.mirror.base_sha, info.commit)
+        assert [(f.path, f.kind.value) for f in diff.files] == [
+            ("link", "added"),
+            ("src/cart.js", "modified"),
+        ]
+
+    asyncio.run(main())
+    assert real.left(run_id) == []
