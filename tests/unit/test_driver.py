@@ -17,6 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,7 @@ import pytest
 from test_store import sample
 
 from mpilot.agents.router import RoutingCounters
-from mpilot.core.clock import SystemClock
+from mpilot.core.clock import FakeClock, SystemClock
 from mpilot.core.errors import (
     AttemptCapError,
     BudgetExceededError,
@@ -861,18 +862,33 @@ def test_a_cancel_reaches_a_run_whose_driver_died(two: tuple[World, RunStore]) -
     assert world.run.status is S.END_CANCELLED
 
 
-def test_the_lease_outlives_long_work_and_long_waits(world: World) -> None:
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_the_lease_outlives_long_work_and_long_waits(kind: str, tmp_path: Path) -> None:
+    """On a clock moved by hand: how busy the computer is makes no difference."""
+    clock = FakeClock()
+    store = (
+        MemoryStore(clock=clock)
+        if kind == "memory"
+        else SqliteRunStore.open(tmp_path / "mpilot.db", clock)
+    )
+    world = World(store)
+
     async def slow(ctx: Ctx) -> StepResult:
-        for _ in range(8):
-            await asyncio.sleep(0.05)
-            lease = world.store.current_lease(ctx.run_id)
-            assert lease is not None
-            assert lease.live(SystemClock().now())
+        def renewed() -> bool:
+            lease = store.current_lease(ctx.run_id)
+            return lease is not None and lease.expires_at == clock.now() + timedelta(seconds=60)
+
+        for _ in range(8):  # more than three times as long as the lease
+            clock.advance(25)
+            await until(renewed)
         return StepResult(E.ENV_DETECTED)
 
-    run_id = go(world.start())
+    budgets = BUDGETS.model_copy(update={"minutes_cap": 60})
+    run_id = go(world.start(budgets=budgets))
     world.on(S.CLONED, slow)
-    assert go(world.driver(lease_ttl_s=0.15).drive(run_id)) is S.END_SUCCESS
+    assert go(world.driver(lease_ttl_s=60, clock=clock).drive(run_id)) is S.END_SUCCESS
+    if isinstance(store, SqliteRunStore):
+        store.close()
 
 
 def test_a_driver_that_lost_its_lease_writes_nothing(two: tuple[World, RunStore]) -> None:
