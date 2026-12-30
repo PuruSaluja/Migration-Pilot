@@ -129,7 +129,7 @@ def test_cwd_and_exit_code(tmp_path: Path) -> None:
 def _alive(pid: int) -> bool:
     try:
         status = Path(f"/proc/{pid}/status").read_text()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):  # gone before the open, or before the read
         return False
     return "\nState:\tZ" not in status
 
