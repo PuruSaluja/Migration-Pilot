@@ -38,6 +38,10 @@ pytestmark = pytest.mark.docker
 
 REGISTRY = NetworkMode.REGISTRY
 FAKE_ADDRESS = "104.16.0.35"
+USED_IMAGES = {
+    *("proxy:1", "node:18", "node:22"),
+    *("python:3.9", "python:3.11", "python:3.12", "python:3.13"),
+}
 KEY = cache_key("python", {"requirements.txt": b"six==1.16.0\n"})
 
 #: Runs inside the sandbox (python images). argv[1] is a JSON list of probes; prints one JSON
@@ -92,7 +96,7 @@ def refs() -> dict[str, str]:
     try:
         out = {}
         for spec in im.image_specs():
-            if spec.key in ("proxy:1", "python:3.12", "node:18", "node:22"):
+            if spec.key in USED_IMAGES:
                 im.build_image(spec)
                 out[spec.key] = im.resolve_image_ref(c, spec.tag)
         return out

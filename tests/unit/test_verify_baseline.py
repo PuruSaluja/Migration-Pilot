@@ -282,12 +282,11 @@ def test_a_green_repo_records_p0_the_count_and_the_test_file_hashes() -> None:
     assert [s.stage for s in b.stages] == [VerifyStage.INSTALL]
 
 
-def test_only_the_install_gets_the_registry_and_tests_run_three_times() -> None:
+def test_only_the_fetch_gets_the_registry_and_tests_run_three_times() -> None:
     _, box = baseline_of(PY_REPO, {"--junitxml": reports(GREEN, GREEN, GREEN)})
-    networks = {cmd: net for cmd, net, _ in box.commands}
-    registry = [c for c, n in networks.items() if n is NetworkMode.REGISTRY]
-    assert len(registry) == 1
-    assert "pip install" in registry[0]
+    assert {net for _, net, _ in box.commands} == {NetworkMode.NONE}
+    assert len([c for c, _, _ in box.commands if "pip install" in c]) == 1
+    assert len(box.fetches) == 1
     test_runs = [(c, e) for c, _, e in box.commands if "--junitxml" in c]
     assert len(test_runs) == 3
     assert all(e["CI"] == "true" for _, e in test_runs)

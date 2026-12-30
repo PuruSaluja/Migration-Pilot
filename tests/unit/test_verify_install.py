@@ -328,9 +328,9 @@ YARN_LOCK = b"# yarn lockfile v1\n"
     "files",
     [
         {"package.json": MANIFEST, "yarn.lock": YARN_LOCK, ".yarnrc.yml": b"yarnPath: ./x.cjs\n"},
-        {"requirements.txt": b"pytest\n", "tests/test_a.py": b"def test_a(): ...\n"},
+        {"pyproject.toml": b"[project]\nname='x'\n", "uv.lock": b"", "pytest.ini": b""},
     ],
-    ids=["yarn berry", "pip"],
+    ids=["yarn berry", "uv"],
 )
 def test_other_package_managers_still_install_as_before(files: Mapping[str, bytes]) -> None:
     _, box, _ = installed(files)

@@ -14,6 +14,9 @@ import pytest
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "mpilot"
 ALLOWED = SRC / "core" / "spawn.py"
+#: Not code of the host: its text runs in a container, with the image's Python. It tries to start
+#: a program to see that the kernel refuses, and loads pip after that.
+IN_A_CONTAINER = {"verify/pip_fetch.py": {"os.execv", "import_module(...)"}}
 
 # Top-level modules (and any submodule) that can start processes.
 FORBIDDEN_MODULES = {
@@ -101,7 +104,17 @@ def test_no_process_spawning_outside_spawn_py() -> None:
         for path in sorted(SRC.rglob("*.py"))
         if path != ALLOWED and (found := violations(path.read_text(encoding="utf-8")))
     }
-    assert offenders == {}
+    assert {name: set(found) for name, found in offenders.items()} == IN_A_CONTAINER
+
+
+def test_what_runs_in_a_container_is_not_imported() -> None:
+    for name in IN_A_CONTAINER:
+        module = Path(name).stem
+        for path in SRC.rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import | ast.ImportFrom):
+                    names = [getattr(node, "module", None) or "", *(a.name for a in node.names)]
+                    assert module not in {part for each in names for part in each.split(".")}, path
 
 
 def test_spawn_py_is_the_module_that_uses_subprocess() -> None:

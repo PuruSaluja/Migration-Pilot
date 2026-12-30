@@ -5,8 +5,8 @@ and the lockfile instead of the workspace, and reaches only the package registry
 package cache and writes the lockfile. *Install*: the repository's own install command runs in
 the work container, which has no network; scripts run there, from what was fetched.
 
-npm, pnpm and yarn classic work like this (`fetch_node.py`). Yarn berry and the Python package
-managers still install with the network open (P2-22g, P2-22c, P2-22d).
+npm, pnpm and yarn classic (`fetch_node.py`) and pip (`fetch_python.py`) work like this. Yarn
+berry, uv, Poetry and PDM still install with the network open (P2-22g, P2-22h, P2-22d).
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from mpilot.policy.gate import TreeReader
 from mpilot.sandbox.base import ExecResult, Sandbox, Workspace
 from mpilot.verify.fetch import FetchPlan
 from mpilot.verify.fetch_node import plan_node_fetch
+from mpilot.verify.fetch_python import plan_python_fetch
 from mpilot.verify.sandbox_io import STAGE_TIMEOUT_S, UnreadableError, put, sh
 
 
@@ -37,7 +38,7 @@ async def install(
     put into the workspace. So is the first one of a repository that has none. A failing
     result is the fetch's or the install's; what mpilot adds to it is marked `[mpilot]`."""
     cmd = detection.install_unfrozen_cmd.value if update_lock else detection.profile.install_cmd
-    plan = await asyncio.to_thread(plan_node_fetch, detection, tree, cmd, update_lock)
+    plan = await asyncio.to_thread(_plan, detection, tree, cmd, update_lock)
     if plan is None:
         return await sh(sb, cmd, network=NetworkMode.REGISTRY)
     got = await sb.fetch(
@@ -55,6 +56,14 @@ async def install(
     result = await sh(sb, plan.before + cmd)
     result = result.model_copy(update={"duration_s": got.result.duration_s + result.duration_s})
     return result if result.exit_code == 0 else _with_notes(result, plan.notes)
+
+
+def _plan(
+    detection: EnvDetection, tree: TreeReader, cmd: str, update_lock: bool
+) -> FetchPlan | None:
+    return plan_node_fetch(detection, tree, cmd, update_lock) or plan_python_fetch(
+        detection, tree, cmd
+    )
 
 
 def _with_notes(result: ExecResult, notes: list[str] | tuple[str, ...]) -> ExecResult:
