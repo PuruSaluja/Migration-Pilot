@@ -32,9 +32,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
-import yaml
-
 from mpilot.core.errors import InputError
+from mpilot.core.yaml_text import UnusableYamlError, read_yaml
 from mpilot.detect.common import Detected, JunitInvocation, check_output_path
 from mpilot.detect.semver import RangeSyntaxError, satisfies
 from mpilot.policy.gate import TreeReader
@@ -517,8 +516,8 @@ def _workspace_globs(pkg: Mapping[str, Any], tree: TreeReader, warnings: list[st
     text = tree.read_text("pnpm-workspace.yaml")
     if text is not None:
         try:
-            doc = yaml.safe_load(text)
-        except yaml.YAMLError:
+            doc = read_yaml(text)
+        except UnusableYamlError:
             warnings.append("pnpm-workspace.yaml is not valid YAML: ignored")
             doc = None
         if isinstance(doc, dict) and isinstance(doc.get("packages"), list):

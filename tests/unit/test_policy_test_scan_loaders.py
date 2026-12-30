@@ -195,6 +195,9 @@ def test_a_spec_that_matches_nothing_does_not_block() -> None:
         ("spec: [[checks]]", "spec"),
         ("spec: 'checks/@(a|b).check.js'", "spec"),  # an extglob the scan cannot match
         ("file: 3", "file"),
+        ("require: !!binary Li9oaWRkZW4vbG9hZC5qcw==", "require"),  # ./hidden/load.js
+        ("require: 2020-01-01", "require"),
+        ("file: !!set {./test/setup.js}", "file"),
     ],
 )
 def test_a_mocha_value_the_scan_cannot_read_blocks(text: str, key: str) -> None:

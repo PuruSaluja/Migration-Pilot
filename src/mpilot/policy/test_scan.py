@@ -97,9 +97,9 @@ from fnmatch import translate
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 import tree_sitter_language_pack as tslp
-import yaml
 from tree_sitter import Node
 
+from mpilot.core.yaml_text import load_yaml
 from mpilot.models.artifacts import check_rel_path
 from mpilot.policy.gate import TreeReader
 from mpilot.policy.test_files import D2Classifier
@@ -3851,12 +3851,12 @@ def _read_mocha(
                 if how == "package":
                     data = data.get("mocha") if isinstance(data, dict) else None
             elif lower.endswith((".yml", ".yaml")):
-                data = yaml.safe_load(source)
+                data = load_yaml(source)
             elif lower.endswith(tuple(_CODE_EXTENSIONS)):  # a module a config loads
                 return _mocha_code(source, path, paths)
             else:
                 data = json.loads(_strip_trailing_commas(_strip_json_comments(source)))
-        except (ValueError, yaml.YAMLError, RecursionError):
+        except (ValueError, RecursionError):  # also `UnusableYamlError`
             return unreadable("not valid JSON or YAML")
     if data is None:
         return _MochaRead()

@@ -36,6 +36,7 @@ from typing import Any, Final
 
 import yaml
 
+from mpilot.core.yaml_text import BoundedLoader, UnusableYamlError, read_yaml
 from mpilot.detect.common import Detected
 from mpilot.detect.node import DEFAULT_NODE_MAJOR, NODE_IMAGE_VERSIONS, NodeDetection
 from mpilot.detect.python import (
@@ -89,8 +90,8 @@ class CiSignals:
 # --- loading workflows ----------------------------------------------------------------------------
 
 
-class _Loader(yaml.SafeLoader):
-    """SafeLoader that leaves numbers like `3.10` as text (plain YAML reads them as 3.1)."""
+class _Loader(BoundedLoader):
+    """One that leaves numbers like `3.10` as text (plain YAML reads them as 3.1)."""
 
 
 _Loader.yaml_implicit_resolvers = {
@@ -183,8 +184,8 @@ def _load_steps(tree: TreeReader, warnings: list[str]) -> list[_Step]:
             warnings.append(f"{path} cannot be read (a symlink, binary or too large): skipped")
             continue
         try:
-            data = yaml.load(text, Loader=_Loader)  # noqa: S506  (a SafeLoader subclass)
-        except (yaml.YAMLError, RecursionError, ValueError):
+            data = read_yaml(text, _Loader)
+        except UnusableYamlError:
             warnings.append(f"{path} is not valid YAML: skipped")
             continue
         jobs = data.get("jobs") if isinstance(data, dict) else None
