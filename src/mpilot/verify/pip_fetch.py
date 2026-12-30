@@ -1,6 +1,7 @@
 """The fetch of pip (SPEC §9.3). This file is not imported by mpilot: `fetch_python.py` sends its
 text to the fetch container, where the image's Python (3.9 to 3.13) runs it with the image's pip.
-So: the standard library and pip only, and nothing newer than Python 3.9.
+So: the standard library and pip only, and nothing newer than Python 3.9. (`uv_fetch.py` uses
+`refuse_programs` and `published` too.)
 
 `pip download` runs the build code of every source package, to learn what it depends on. Here
 
@@ -64,18 +65,19 @@ builds: dict[tuple[tuple[str, ...], tuple[str, ...]], None] = {}
 finders: list[Any] = []  # pip's `PackageFinder` of the request, last
 
 
-def refuse_programs() -> None:
-    """From here on neither this process nor a child can start a program (seccomp)."""
+def refuse_programs(*, by_handle: bool = False) -> None:
+    """From here on neither this process nor a child can start a program (seccomp). `by_handle`
+    leaves `execveat`, which only `os.execve` of an open file uses, for a program of ours."""
     arch, execve, execveat = SYSCALLS[platform.machine()]
     refuse = 0x00050000 | errno.EACCES  # SECCOMP_RET_ERRNO
+    calls = [execve] if by_handle else [execve, execveat]
     rules = [
         (0x20, 0, 0, 4),  # load the architecture
         (0x15, 1, 0, arch),
         (0x06, 0, 0, 0x80000000),  # another one: SECCOMP_RET_KILL_PROCESS
         (0x20, 0, 0, 0),  # load the number of the system call
-        (0x35, 3, 0, X32),  # this number or a higher one
-        (0x15, 2, 0, execve),
-        (0x15, 1, 0, execveat),
+        (0x35, len(calls) + 1, 0, X32),  # this number or a higher one
+        *((0x15, len(calls) - n, 0, call) for n, call in enumerate(calls)),
         (0x06, 0, 0, 0x7FFF0000),  # SECCOMP_RET_ALLOW
         (0x06, 0, 0, refuse),
     ]
@@ -133,9 +135,19 @@ def leading_folder(names: list[str]) -> str:
     return f"{folders.pop()}/" if len(folders) == 1 else ""
 
 
-def published_metadata(source: pathlib.Path, name: str, version: str) -> pathlib.Path:
-    """A `.dist-info` folder for a source package, from the metadata it was published with. (A
-    folder of the repository has a PKG-INFO that mpilot wrote.)"""
+class Published(importlib.metadata.PathDistribution):
+    def __init__(self, folder: pathlib.Path) -> None:
+        super().__init__(folder)
+        self.folder = folder
+
+    def read_text(self, filename: str | os.PathLike[str]) -> str | None:
+        """Python's own fails if the text is not UTF-8."""
+        file = self.folder / filename
+        return file.read_text("utf-8", "replace") if file.is_file() else None
+
+
+def published(source: pathlib.Path) -> tuple[Any, list[str], list[str]]:
+    """The metadata a source package was published with: PKG-INFO, requirements and extras."""
     info = source / "PKG-INFO"
     text = info.read_text("utf-8", "replace") if info.is_file() else ""
     headers = email.parser.HeaderParser().parsestr(text)
@@ -144,15 +156,22 @@ def published_metadata(source: pathlib.Path, name: str, version: str) -> pathlib
     if not requires:  # setuptools wrote them to another file for a long time
         folders = sorted([*source.glob("*.egg-info"), *source.glob("*/*.egg-info")])
         for folder in folders[:1]:
-            requires = importlib.metadata.PathDistribution(folder).requires or []
+            requires = Published(folder).requires or []
             extras += re.findall(r'extra == "([^"]+)"', "\n".join(requires))
+    return headers, [" ".join(each.split()) for each in requires], [*dict.fromkeys(extras)]
+
+
+def published_metadata(source: pathlib.Path, name: str, version: str) -> pathlib.Path:
+    """A `.dist-info` folder for a source package, from the metadata it was published with. (A
+    folder of the repository has a PKG-INFO that mpilot wrote.)"""
+    headers, requires, extras = published(source)
     name, version = headers.get("Name") or name, headers.get("Version") or version
     lines = [
         "Metadata-Version: 2.1",
         f"Name: {name}",
         f"Version: {version}",
         *(f"Requires-Python: {each}" for each in headers.get_all("Requires-Python") or []),
-        *(f"Provides-Extra: {each}" for each in dict.fromkeys(extras)),
+        *(f"Provides-Extra: {each}" for each in extras),
         *(f"Requires-Dist: {each}" for each in requires),
     ]
     # pip reads the name from the folder too.

@@ -5,8 +5,8 @@ and the lockfile instead of the workspace, and reaches only the package registry
 package cache and writes the lockfile. *Install*: the repository's own install command runs in
 the work container, which has no network; scripts run there, from what was fetched.
 
-npm, pnpm and yarn classic (`fetch_node.py`) and pip (`fetch_python.py`) work like this. Yarn
-berry, uv, Poetry and PDM still install with the network open (P2-22g, P2-22h, P2-22d).
+npm, pnpm and yarn classic (`fetch_node.py`), pip (`fetch_python.py`) and uv (`fetch_uv.py`) work
+like this. Yarn berry, Poetry and PDM still install with the network open (P2-22g, P2-22d).
 """
 
 from __future__ import annotations
@@ -20,7 +20,10 @@ from mpilot.sandbox.base import ExecResult, Sandbox, Workspace
 from mpilot.verify.fetch import FetchPlan
 from mpilot.verify.fetch_node import plan_node_fetch
 from mpilot.verify.fetch_python import plan_python_fetch
+from mpilot.verify.fetch_uv import plan_uv_fetch
 from mpilot.verify.sandbox_io import STAGE_TIMEOUT_S, UnreadableError, put, sh
+
+_MARK = "[mpilot] "
 
 
 async def install(
@@ -55,19 +58,24 @@ async def install(
         return _with_notes(failed, [f"the new lockfile cannot be written: {exc}"])
     result = await sh(sb, plan.before + cmd)
     result = result.model_copy(update={"duration_s": got.result.duration_s + result.duration_s})
-    return result if result.exit_code == 0 else _with_notes(result, plan.notes)
+    if result.exit_code == 0:
+        return result
+    said = [x[len(_MARK) :] for x in got.result.stderr_tail.splitlines() if x.startswith(_MARK)]
+    return _with_notes(result, [*plan.notes, *said[-10:]])
 
 
 def _plan(
     detection: EnvDetection, tree: TreeReader, cmd: str, update_lock: bool
 ) -> FetchPlan | None:
-    return plan_node_fetch(detection, tree, cmd, update_lock) or plan_python_fetch(
-        detection, tree, cmd
+    return (
+        plan_node_fetch(detection, tree, cmd, update_lock)
+        or plan_python_fetch(detection, tree, cmd)
+        or plan_uv_fetch(detection, tree, cmd, update_lock)
     )
 
 
 def _with_notes(result: ExecResult, notes: list[str] | tuple[str, ...]) -> ExecResult:
-    text = "".join(f"\n[mpilot] {note}" for note in notes)
+    text = "".join(f"\n{_MARK}{note}" for note in notes)
     return result.model_copy(update={"stderr_tail": result.stderr_tail + text})
 
 

@@ -413,7 +413,7 @@ def test_a_project_costs_little_to_read(files: Mapping[str, str], requires: int)
 def test_a_pyproject_costs_little_to_read(text: str, small: bool) -> None:
     started = time.monotonic()
     found = project({"pyproject.toml": text})
-    assert ("pyproject.toml, it is too large" not in found.unread) is small
+    assert ("pyproject.toml, it is too large or not UTF-8" not in found.unread) is small
     assert time.monotonic() - started < 10
 
 
@@ -526,6 +526,12 @@ def test_the_metadata_a_package_was_published_with(tmp_path: Path) -> None:
         "Requires-Python: >=3.8\n"
         "Provides-Extra: x\nRequires-Dist: c>=1 ,<2\nRequires-Dist: d; extra == 'x'\n"
     )
+
+
+def test_a_comment_that_is_not_utf_8_does_not_matter(tmp_path: Path) -> None:
+    (tmp_path / "p.egg-info").mkdir()
+    (tmp_path / "p.egg-info/requires.txt").write_bytes(b"a>=1\n[d\xe9v]\nb\n")
+    assert "Requires-Dist: a>=1\n" in published(tmp_path, {})
 
 
 def test_older_packages_say_it_in_another_file(tmp_path: Path) -> None:

@@ -1,6 +1,6 @@
 """What a package manager's fetch needs (SPEC §9.3): one `FetchPlan` per manager, made from a
 commit of the mirror. `install.py` carries it out; `fetch_node.py` makes the plans for npm,
-pnpm and yarn."""
+pnpm and yarn, `fetch_python.py` those for pip and `fetch_uv.py` those for uv."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from mpilot.policy.gate import TreeReader
 #: Packed packages a manifest can name as `file:x.tgz`.
 ARCHIVES: Final = (".tgz", ".tar.gz", ".tar")
 MAX_FILE_BYTES: Final = 100 * 1024 * 1024
+PYPI_HOSTS: Final = frozenset({"pypi.org", "files.pythonhosted.org"})
 
 
 @dataclass(frozen=True)
@@ -44,3 +45,8 @@ def copy_files(tree: TreeReader, wanted: Callable[[str, str], bool]) -> dict[str
 
 def is_archive(name: str) -> bool:
     return name.lower().endswith(ARCHIVES)
+
+
+def is_package(name: str) -> bool:
+    """A packed Python package."""
+    return is_archive(name) or name.lower().endswith((".whl", ".zip"))

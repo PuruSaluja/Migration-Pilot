@@ -2,7 +2,8 @@
 
 `pip_fetch.py` does it, in the container: it downloads what the install command asks for, and
 what the source packages among it need to be built, and runs nothing. The install then builds
-and installs from those files (`before`). uv, Poetry and PDM have no fetch yet (P2-22h, P2-22d).
+and installs from those files (`before`). uv has a fetch of its own (`fetch_uv.py`), Poetry and
+PDM have none yet (P2-22d).
 
 A project of the repository (`-e .`) is there with its build settings and a PKG-INFO that says
 what it depends on (`python_metadata.py`), and none of its code.
@@ -27,10 +28,9 @@ from mpilot.detect.env import EnvDetection
 from mpilot.models.artifacts import FileBlob
 from mpilot.policy.gate import TreeReader
 from mpilot.sandbox.cache import CACHE_MOUNT
-from mpilot.verify.fetch import FetchPlan, copy_files, is_archive
+from mpilot.verify.fetch import PYPI_HOSTS, FetchPlan, copy_files, is_package
 from mpilot.verify.python_metadata import Project, read_project
 
-PYPI_HOSTS: Final = frozenset({"pypi.org", "files.pythonhosted.org"})
 STORE: Final = f"{CACHE_MOUNT}/pip-files"
 
 #: The repository's files are read on the host (H6), so what reading them may cost is limited.
@@ -77,12 +77,10 @@ def plan_python_fetch(detection: EnvDetection, tree: TreeReader, cmd: str) -> Fe
         _add_project(files, tree, folder, project)
         where = folder or "the project"
         notes += [f"{where}: could not be read without running it: {it}" for it in project.unread]
-    files |= copy_files(
-        tree, lambda path, name: is_archive(name) or name.lower().endswith((".whl", ".zip"))
-    )
+    files |= copy_files(tree, lambda path, name: is_package(name))
     spec = {
         "requests": requests,
-        "builds": _builds(projects, notes),
+        "builds": builds_of(projects, notes),
         "store": STORE,
         "list": f"list-{secrets.token_hex(8)}.html",
     }
@@ -97,7 +95,7 @@ def plan_python_fetch(detection: EnvDetection, tree: TreeReader, cmd: str) -> Fe
             f"export PIP_NO_INDEX=true PIP_FIND_LINKS={STORE}/{spec['list']} PIP_RETRIES=0 "
             "PIP_DISABLE_PIP_VERSION_CHECK=true; "
         ),
-        from_git=partial(_from_git, lines, projects),
+        from_git=partial(from_git, lines, projects),
         notes=tuple(notes[:10]),
     )
 
@@ -244,7 +242,7 @@ def _folder(line: str) -> str | None:
     return "" if folder == "." else folder
 
 
-def _builds(projects: dict[str, Project], notes: list[str]) -> list[list[str]]:
+def builds_of(projects: dict[str, Project], notes: list[str]) -> list[list[str]]:
     builds: list[list[str]] = []
     for each in projects.values():
         if each.build_requires and each.build_requires not in builds:
@@ -270,7 +268,7 @@ def _add_project(
 # --- packages from git ---------------------------------------------------------------------------
 
 
-def _from_git(lines: list[str], projects: dict[str, Project]) -> Iterator[str]:
+def from_git(lines: list[str], projects: dict[str, Project]) -> Iterator[str]:
     asked = [line for line in lines if not line.lstrip().startswith("#")]
     for project in projects.values():
         asked += [*project.requires, *(each for more in project.extras.values() for each in more)]

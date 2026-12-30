@@ -237,6 +237,15 @@ def test_a_command_that_is_not_understood_is_said_when_it_fails(fails: str) -> N
     assert got.stderr_tail == "npm said"
 
 
+def test_what_the_fetch_said_is_told_when_the_install_fails() -> None:
+    files = {"package.json": MANIFEST, "package-lock.json": LOCK}
+    said = result().model_copy(update={"stderr_tail": "Building x\n[mpilot] a may not install\nok"})
+    got, _, _ = installed(files, FakeSandbox(result=result(1), fetch_result=said))
+    assert got.stderr_tail == "npm said\n[mpilot] a may not install"
+    got, _, _ = installed(files, FakeSandbox(result=result(), fetch_result=said))
+    assert got.stderr_tail == "npm said"
+
+
 def test_packages_from_git_are_named() -> None:
     specs = {
         "a": "git+https://example.com/a.git",
@@ -328,9 +337,9 @@ YARN_LOCK = b"# yarn lockfile v1\n"
     "files",
     [
         {"package.json": MANIFEST, "yarn.lock": YARN_LOCK, ".yarnrc.yml": b"yarnPath: ./x.cjs\n"},
-        {"pyproject.toml": b"[project]\nname='x'\n", "uv.lock": b"", "pytest.ini": b""},
+        {"pyproject.toml": b"[project]\nname='x'\n", "pdm.lock": b"", "pytest.ini": b""},
     ],
-    ids=["yarn berry", "uv"],
+    ids=["yarn berry", "pdm"],
 )
 def test_other_package_managers_still_install_as_before(files: Mapping[str, bytes]) -> None:
     _, box, _ = installed(files)

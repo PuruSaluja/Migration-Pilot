@@ -138,7 +138,7 @@ class Index(http.server.BaseHTTPRequestHandler):
             for each in found
         )
         body = FILES.get(path) or links.encode()
-        if path in FILES:
+        if path in FILES and self.command == "GET":
             open("/cache/served", "a").write(path + "\\n")
         self.send_response(200 if body else 404)
         kind = "application/octet-stream" if path in FILES else "text/html"
@@ -146,7 +146,9 @@ class Index(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "max-age=600")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command == "GET":
+            self.wfile.write(body)
+    do_HEAD = do_GET  # uv asks
     def log_message(self, *args):
         pass
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 8000), Index)
@@ -334,10 +336,13 @@ def everything():
 @every_pip
 def test_the_kernel_refuses_every_program(box: DockerSandbox, run: Runner) -> None:  # noqa: F811
     def go(before: str) -> str:
+        before = f"open('/cache/ran', 'w').close()\n{before}"
         code = f"{_SCRIPT.partition('if __name__')[0]}\n{TRY}\n{before}\neverything()"
         got = run(box.fetch([*PYTHON, code], files={}, hosts=PYPI_HOSTS, timeout_s=60)).result
         assert got.exit_code == 0, got
         return in_cache(box)
 
     assert go("refuse_programs()") == ""
+    # What uv is started with, and nobody else uses.
+    assert go("refuse_programs(by_handle=True)").split() == ["ran"]
     assert go("").split() == ["ran"] * 6  # the control

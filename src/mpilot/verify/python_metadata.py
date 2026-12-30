@@ -1,9 +1,9 @@
 """What a Python project in the repository depends on, read without running it (SPEC §9.3).
 
 pip asks the project's build code, which may not run while the network is open. This reads the
-same answer from `pyproject.toml`, `setup.cfg` and the literal arguments in `setup.py`, and
-writes it as a PKG-INFO, which `pip_fetch.py` uses. What only running the code can tell is in
-`Project.unread`: the owner is told when an install fails.
+same answer from `pyproject.toml`, `setup.cfg` and the literal arguments in `setup.py`. For pip it
+is written as a PKG-INFO, for uv into the project's settings (`fetch_uv.py`). What only running the
+code can tell is in `Project.unread`: the owner is told when an install fails.
 
 The files are the repository's (H6): what one project may cost to read is limited.
 """
@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import ast
 import configparser
-import contextlib
 import posixpath
 import re
 import tomllib
@@ -26,7 +25,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from mpilot.policy.gate import TreeReader
 
 #: A version only the build code knows. High: packages that need this one say `>=`.
-_UNKNOWN_VERSION: Final = "9999"
+UNKNOWN_VERSION: Final = "9999"
 _NAME: Final = re.compile(r"(?=.{1,200}$)[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 _VERSION: Final = re.compile(r"[A-Za-z0-9.!+_-]{1,100}")
 _EXTRA: Final = re.compile(r"[\w.-]*(?::[^\n]*)?")
@@ -52,7 +51,7 @@ MAX_SQUARED_DOTS: Final = 10_000_000  # the sum for all lines
 @dataclass
 class Project:
     name: str
-    version: str = _UNKNOWN_VERSION
+    version: str = UNKNOWN_VERSION
     requires: list[str] = field(default_factory=list)
     extras: dict[str, list[str]] = field(default_factory=dict)
     build_requires: list[str] = field(default_factory=list)  # `setup_requires`
@@ -60,15 +59,39 @@ class Project:
 
     def pkg_info(self) -> bytes:
         lines = ["Metadata-Version: 2.1", f"Name: {self.name}", f"Version: {self.version}"]
-        lines += [f"Requires-Dist: {_with_marker(each, '')}" for each in self.requires]
+        for extra, requires in self.by_extra().items():
+            lines += [f"Provides-Extra: {extra}"] if extra else []
+            condition = f'extra == "{extra}"' if extra else ""
+            lines += [f"Requires-Dist: {_with_marker(each, condition)}" for each in requires]
+        return ("\n".join(" ".join(line.split()) for line in lines) + "\n").encode()
+
+    def by_extra(self) -> dict[str, list[str]]:
+        """The requirements of each extra, and under "" those without one."""
+        found = {"": [*self.requires]}
         for key, requires in self.extras.items():
             extra, _, marker = key.partition(":")  # `dev:python_version < "3.11"` in setup.py
             condition = f"({marker.strip()})" if marker.strip() else ""
-            if extra.strip():
-                lines.append(f"Provides-Extra: {extra.strip()}")
-                condition += f'{" and " if condition else ""}extra == "{extra.strip()}"'
-            lines += [f"Requires-Dist: {_with_marker(each, condition)}" for each in requires]
-        return ("\n".join(" ".join(line.split()) for line in lines) + "\n").encode()
+            found.setdefault(extra.strip(), []).extend(
+                _with_marker(each, condition) for each in requires
+            )
+        return found
+
+
+class UnusableTomlError(ValueError):
+    """Not TOML, or more than its reader can take."""
+
+
+def read_toml(tree: TreeReader, path: str) -> dict[str, Any]:
+    """What is in a TOML file of the repository; nothing if there is no such file."""
+    if path not in tree.paths():
+        return {}
+    text = tree.read_text(path)
+    if text is None or not _is_small_toml(text):
+        raise UnusableTomlError(f"{path}, it is too large or not UTF-8")
+    try:
+        return tomllib.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise UnusableTomlError(f"{path}, it is not valid TOML") from exc
 
 
 def _with_marker(requirement: str, condition: str) -> str:
@@ -79,16 +102,16 @@ def _with_marker(requirement: str, condition: str) -> str:
     return f"{parsed} ; {' and '.join(markers)}" if markers else str(parsed)
 
 
-def read_project(tree: TreeReader, folder: str) -> Project:
-    """The project in `folder` ("" for the root)."""
-    text = tree.read_text(posixpath.join(folder, "pyproject.toml"))
+def read_project(tree: TreeReader, folder: str, pyproject: dict[str, Any] | None = None) -> Project:
+    """The project in `folder` ("" for the root). `pyproject`: its pyproject.toml, if that has
+    been read already."""
     project = Project(name=posixpath.basename(folder) or "project")
-    pyproject: dict[str, Any] = {}
-    if text is not None and not _is_small_toml(text):
-        project.unread.append("pyproject.toml, it is too large")
-    else:
-        with contextlib.suppress(ValueError, RecursionError):  # pip says what is wrong with it
-            pyproject = tomllib.loads(text or "")
+    try:
+        if pyproject is None:
+            pyproject = read_toml(tree, posixpath.join(folder, "pyproject.toml"))
+    except UnusableTomlError as exc:
+        pyproject = {}
+        project.unread.append(str(exc))
     if not _NAME.fullmatch(project.name):
         project.name = "project"
     table = _table(pyproject, "project")
