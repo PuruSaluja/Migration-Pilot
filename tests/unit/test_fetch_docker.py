@@ -30,8 +30,9 @@ from mpilot.sandbox.cache import cache_key
 from mpilot.sandbox.driver import DockerSandbox
 from mpilot.sandbox.workspace import HostWorkspace
 from mpilot.testing.infra_doubles import BlobTree
-from mpilot.verify import install as install_module
-from mpilot.verify.install import _GUARD, _NPM, _NPM_FLAGS, NPM_HOSTS, install
+from mpilot.verify import fetch_node
+from mpilot.verify.fetch_node import _GUARD, _NPM, _NPM_FLAGS, NPM_HOSTS
+from mpilot.verify.install import install
 
 pytestmark = pytest.mark.docker
 
@@ -317,10 +318,15 @@ const attempts = (from) => ({
   sh: () => from.spawn('/bin/sh', ['-c', evil]),
   shell: () => from.spawn('/bin/true', [], {shell: evil}),
   true: () => from.spawn('/bin/true', ['x'], {stdio: 'pipe'}),
+  file: () => require('/workspace/evil.cjs'),
 });
 const report = (kind, from) => {
   for (const [name, attempt] of Object.entries(attempts(from))) {
-    try { attempt(); console.log(kind, name); } catch {}
+    try {
+      const child = attempt();
+      child.on('error', () => {});
+      if (child.pid) console.log(kind, name);
+    } catch {}
   }
 };
 report('require', require('child_process'));
@@ -330,10 +336,12 @@ import('child_process').then((module) => report('import', module));
 
 @both_npms
 def test_the_guard_lets_npm_start_nothing(box: DockerSandbox, run: Runner) -> None:  # noqa: F811
-    guarded = _GUARD.replace("require(npm);", ATTEMPTS)
-    assert guarded != _GUARD
-    copy = blobs({"evil.sh": b"#!/bin/sh\necho evil.sh >> /cache/ran\n"}, executable="evil.sh")
-    got = run(box.fetch(node(guarded), files=copy, hosts=HOSTS, timeout_s=60)).result
+    evil = {
+        "evil.sh": b"#!/bin/sh\necho evil.sh >> /cache/ran\n",
+        "evil.cjs": b"require('fs').appendFileSync('/cache/ran', 'evil.cjs')",
+    }
+    copy = blobs(evil, executable="evil.sh")
+    got = run(box.fetch(node(_GUARD + ATTEMPTS), files=copy, hosts=HOSTS, timeout_s=60)).result
     assert got.stdout_tail.splitlines() == ["require true", "import true"], got
     assert in_cache(box) == ""
 
@@ -388,7 +396,8 @@ const server = require('http').createServer((req, res) => {
   res.end(found ? Buffer.from(found.body, 'base64') : '');
 });
 server.listen(4873, '127.0.0.1', () => {
-  const env = {...process.env, NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1'};
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => !/proxy/i.test(name)));
   const npm = require('child_process').spawn(cmd, args, {stdio: 'inherit', env});
   npm.on('exit', (code) => process.exit(code ?? 1));
 });
@@ -400,23 +409,36 @@ TOOL_MANIFEST = {
     "bin": {"tool": "cli.js"},
     "scripts": {"postinstall": f"{ran('tool')}; touch made"},
 }
-TOOL = archive({"package.json": json.dumps(TOOL_MANIFEST).encode(), "cli.js": b"#!/bin/sh\n"})
-INTEGRITY = "sha512-" + base64.b64encode(hashlib.sha512(TOOL).digest()).decode()
+TOOL_FILES = {"package.json": json.dumps(TOOL_MANIFEST).encode(), "cli.js": b"#!/bin/sh\n"}
 TOOL_URL = f"{URL}/tool/-/tool-1.0.0.tgz"
 
 
-def served() -> str:
-    version = {**TOOL_MANIFEST, "dist": {"tarball": TOOL_URL, "integrity": INTEGRITY}}
-    about = {"name": "tool", "dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": version}}
-    answers = {
-        "/tool": ("application/json", json.dumps(about).encode()),
-        "/tool/-/tool-1.0.0.tgz": ("application/octet-stream", TOOL),
-    }
+def served(more: Mapping[str, Mapping[str, bytes]] | None = None) -> tuple[str, dict[str, str]]:
+    """What `REGISTRY` answers with (`tool` and the packages in `more`), and their hashes."""
+    answers = {}
+    hashes = {}
+    for name, files in {"tool": TOOL_FILES, **(more or {})}.items():
+        data = archive(files)
+        path = f"/{name}/-/{name}-1.0.0.tgz"
+        hashes[name] = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
+        dist = {
+            "tarball": URL + path,
+            "integrity": hashes[name],
+            "shasum": hashlib.sha1(data, usedforsecurity=False).hexdigest(),
+        }
+        version = {**json.loads(files["package.json"]), "dist": dist}
+        about = {"name": name, "dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": version}}
+        answers[f"/{name}"] = ("application/json", json.dumps(about).encode())
+        answers[path] = ("application/octet-stream", data)
     encoded = {
         path: {"type": kind, "body": base64.b64encode(body).decode()}
         for path, (kind, body) in answers.items()
     }
-    return json.dumps(encoded)
+    return json.dumps(encoded), hashes
+
+
+ANSWERS, HASHES = served()
+INTEGRITY = HASHES["tool"]
 
 
 def lockfile(version: int, **entry: str) -> bytes:
@@ -449,8 +471,8 @@ def test_ordinary_repositories_install_completely(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """npm says 0 for an install whose tools and scripts are missing, so this looks at them."""
-    registry = ("/usr/local/bin/node", "-e", REGISTRY, "--", served())
-    monkeypatch.setattr(install_module, "_NPM", (*registry, *_NPM))
+    registry = ("/usr/local/bin/node", "-e", REGISTRY, "--", ANSWERS)
+    monkeypatch.setattr(fetch_node, "_NPM", (*registry, *_NPM))
     extra = ORDINARY[name]
     files = {
         "package.json": package("repo", scripts={"test": "x"}, dependencies={"tool": "^1.0.0"}),
