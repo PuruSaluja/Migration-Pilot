@@ -20,8 +20,9 @@ from test_fetch_pip import TESTS, tree_of
 from mpilot.detect.env import DetectOverrides, detect_env
 from mpilot.verify import uv_fetch
 from mpilot.verify.fetch import PYPI_HOSTS, FetchPlan
-from mpilot.verify.fetch_uv import _BEFORE, _SCRIPTS, _blob, _read_command, plan_uv_fetch
+from mpilot.verify.fetch_uv import _ADDED_TO, _BEFORE, _SCRIPTS, _read_command, plan_uv_fetch
 from mpilot.verify.python_metadata import MAX_PYPROJECT
+from mpilot.verify.toml_text import toml_blob
 
 ROOT = '[project]\nname = "root"\nversion = "1"\n'
 
@@ -220,7 +221,7 @@ def test_a_number_too_long_to_write_is_said() -> None:
         f"[project]\nname = {long}\nversion = {long}\ndynamic = ['version']\n",
     ):
         notes = planned({"pyproject.toml": text}).notes
-        assert "the settings of uv have a number that is too large" in notes
+        assert "the settings have a number that is too large" in notes
 
 
 def test_the_root_of_a_workspace_need_not_be_a_project() -> None:
@@ -290,6 +291,11 @@ n = [1, 2.5, true, false, -3, inf]
 d = [1979-05-27, 07:32:00, 1979-05-27T07:32:00]
 t = {x = [{y = {z = []}}, {}], "é" = ""}
 dependency-metadata = []
+[mixed]
+b = 1
+a.x.y = 1
+c = 1
+d.z = []
 [sub."x.y"]
 k = 1
 [[sub.dependency-metadata]]
@@ -299,9 +305,10 @@ name = "b"
 """
     table = tomllib.loads(text)
     notes: list[str] = []
-    written = _blob(table, notes).data.decode()
+    written = toml_blob(table, notes, _ADDED_TO).data.decode()
     del table["dependency-metadata"]  # an empty list could not be added to
     assert tomllib.loads(written) == table
+    assert [*tomllib.loads(written)["mixed"]] == ["b", "a", "c", "d"]
     more = tomllib.loads(written + "\n[[sub.dependency-metadata]]\nname = 'c'\n")
     assert [each["name"] for each in more["sub"]["dependency-metadata"]] == ["a", "b", "c"]
     assert notes == []

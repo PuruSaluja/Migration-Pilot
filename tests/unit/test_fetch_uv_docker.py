@@ -19,7 +19,8 @@ from mpilot.sandbox.driver import DockerSandbox
 from mpilot.sandbox.workspace import HostWorkspace
 from mpilot.testing.infra_doubles import BlobTree
 from mpilot.verify import fetch_uv
-from mpilot.verify.fetch_uv import _LOADER, _SCRIPTS
+from mpilot.verify.fetch import LOADER
+from mpilot.verify.fetch_uv import _SCRIPTS
 from mpilot.verify.install import install
 
 pytestmark = pytest.mark.docker
@@ -64,7 +65,7 @@ REPO = {
 
 def serving(monkeypatch: pytest.MonkeyPatch, scripts: str) -> None:
     served = json.dumps({path: base64.b64encode(data).decode() for path, data in SERVED.items()})
-    command = (*PYTHON, f"{INDEX}\n{_LOADER}", served, scripts)
+    command = (*PYTHON, f"{INDEX}\n{LOADER}", served, scripts)
     monkeypatch.setattr(fetch_uv, "_UV", command)
 
 

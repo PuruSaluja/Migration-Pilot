@@ -19,6 +19,8 @@ ALLOWED = SRC / "core" / "spawn.py"
 IN_A_CONTAINER = {
     "verify/pip_fetch.py": {"os.execv", "import_module(...)"},
     "verify/uv_fetch.py": {"os.fork", "os.execve"},
+    "verify/poetry_fetch.py": set(),
+    "verify/poetry_offline.py": set(),
 }
 
 # Top-level modules (and any submodule) that can start processes.
@@ -107,7 +109,8 @@ def test_no_process_spawning_outside_spawn_py() -> None:
         for path in sorted(SRC.rglob("*.py"))
         if path != ALLOWED and (found := violations(path.read_text(encoding="utf-8")))
     }
-    assert {name: set(found) for name, found in offenders.items()} == IN_A_CONTAINER
+    allowed = {name: found for name, found in IN_A_CONTAINER.items() if found}
+    assert {name: set(found) for name, found in offenders.items()} == allowed
 
 
 def test_what_runs_in_a_container_is_not_imported() -> None:

@@ -348,6 +348,15 @@ def test_other_package_managers_still_install_as_before(files: Mapping[str, byte
     assert network is NetworkMode.REGISTRY
 
 
+@pytest.mark.parametrize("name", ["uv.lock", "poetry.lock"])
+def test_uv_and_poetry_install_without_the_network(name: str) -> None:
+    files = {"pyproject.toml": b"[project]\nname='x'\nversion='1'\n", name: b"", "pytest.ini": b""}
+    _, box, _ = installed(files)
+    assert len(box.fetches) == 1
+    [(_, network)] = box.execs
+    assert network is NetworkMode.NONE
+
+
 # --- pnpm ----------------------------------------------------------------------------------------
 
 

@@ -98,6 +98,11 @@ mypy_path = "src"
 plugins = ["pydantic.mypy"]
 packages = ["mpilot"]
 
+# Only in the image: `verify/poetry_*.py` runs there.
+[[tool.mypy.overrides]]
+module = ["poetry.*", "cleo.*", "build.*"]
+ignore_missing_imports = true
+
 # ---------------------------------------------------------------- pytest
 [tool.pytest.ini_options]
 testpaths = ["tests"]

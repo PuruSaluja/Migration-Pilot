@@ -1,11 +1,13 @@
 """What a package manager's fetch needs (SPEC §9.3): one `FetchPlan` per manager, made from a
 commit of the mirror. `install.py` carries it out; `fetch_node.py` makes the plans for npm,
-pnpm and yarn, `fetch_python.py` those for pip and `fetch_uv.py` those for uv."""
+pnpm and yarn, `fetch_python.py` those for pip, `fetch_uv.py` those for uv and `fetch_poetry.py`
+those for Poetry."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
 from mpilot.models.artifacts import FileBlob
@@ -15,6 +17,25 @@ from mpilot.policy.gate import TreeReader
 ARCHIVES: Final = (".tgz", ".tar.gz", ".tar")
 MAX_FILE_BYTES: Final = 100 * 1024 * 1024
 PYPI_HOSTS: Final = frozenset({"pypi.org", "files.pythonhosted.org"})
+
+#: Runs the last of several `scripts` in a container: `python -c LOADER <scripts> <JSON for main>`.
+LOADER: Final = """
+import json, sys, types
+for name, text in json.loads(sys.argv[1]):
+    module = sys.modules[name] = types.ModuleType(name)
+    exec(compile(text, name, "exec"), module.__dict__)
+sys.exit(module.main(json.loads(sys.argv[2])))
+"""
+
+
+def scripts(*names: str) -> list[tuple[str, str]]:
+    """Files of this folder as text, each with its module name: a later one can import from an
+    earlier one. mpilot itself never imports them."""
+    folder = Path(__file__).parent
+    return [
+        (f"mpilot.verify.{name}", (folder / f"{name}.py").read_text(encoding="utf-8"))
+        for name in names
+    ]
 
 
 @dataclass(frozen=True)

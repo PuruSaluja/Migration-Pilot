@@ -11,7 +11,6 @@ it gets a copy in which the unpacked packages, the large part, are links to the 
 
 from __future__ import annotations
 
-import datetime
 import fnmatch
 import json
 import posixpath
@@ -20,39 +19,27 @@ import shlex
 from collections import deque
 from collections.abc import Iterator, Mapping
 from functools import partial
-from pathlib import Path
 from typing import Any, Final
 
 from mpilot.detect.env import EnvDetection
-from mpilot.models.artifacts import FileBlob
 from mpilot.policy.gate import TreeReader
 from mpilot.sandbox.cache import CACHE_ENV
-from mpilot.verify.fetch import PYPI_HOSTS, FetchPlan, copy_files, is_package
+from mpilot.verify.fetch import LOADER, PYPI_HOSTS, FetchPlan, copy_files, is_package, scripts
 from mpilot.verify.fetch_python import MAX_PROJECTS, builds_of, from_git
 from mpilot.verify.python_metadata import (
     UNKNOWN_VERSION,
     Project,
-    UnusableTomlError,
+    read_or_note,
     read_project,
-    read_toml,
+    table_in,
 )
+from mpilot.verify.toml_text import toml_blob
 
 LOCK: Final = "uv.lock"
 MAX_GLOBS: Final = 50
 
-#: The second script imports from the first, and both are only text here.
-_SCRIPTS: Final = [
-    (f"mpilot.verify.{name}", Path(__file__).with_name(f"{name}.py").read_text(encoding="utf-8"))
-    for name in ("pip_fetch", "uv_fetch")
-]
-_LOADER: Final = """
-import json, sys, types
-for name, text in json.loads(sys.argv[1]):
-    module = sys.modules[name] = types.ModuleType(name)
-    exec(compile(text, name, "exec"), module.__dict__)
-sys.exit(module.main(json.loads(sys.argv[2])))
-"""
-_UV: Final = ("/usr/local/bin/python", "-I", "-c", _LOADER, json.dumps(_SCRIPTS))
+_SCRIPTS: Final = scripts("pip_fetch", "uv_fetch")
+_UV: Final = ("/usr/local/bin/python", "-I", "-c", LOADER, json.dumps(_SCRIPTS))
 #: The image's Python, whatever `.python-version` says: there is no other, and none is downloaded.
 _PYTHON: Final = {
     "UV_PYTHON": "/usr/local/bin/python",
@@ -114,6 +101,8 @@ _SETTINGS: Final = frozenset(
         *("required-version", "resolution", "sources", "upgrade-package", "workspace"),
     }
 )
+#: uv is told more by adding a `[[...]]` at the end of the file.
+_ADDED_TO: Final = ("dependency-metadata",)
 _PROJECT: Final = ("name", "version", "requires-python", "dependencies", "optional-dependencies")
 
 
@@ -132,13 +121,15 @@ def plan_uv_fetch(
 
     settings, projects, unversioned = _projects(tree, notes)
     files = {
-        posixpath.join(folder, "pyproject.toml"): _blob(table, notes)
+        posixpath.join(folder, "pyproject.toml"): toml_blob(table, notes, _ADDED_TO)
         for folder, table in settings.items()
     }
     config, key = "pyproject.toml", "tool.uv.dependency-metadata"
     if "uv.toml" in tree.paths():  # then uv ignores `[tool.uv]`
         config, key = "uv.toml", "dependency-metadata"
-        files[config] = _blob(_only_settings(_read(tree, config, notes)), notes)
+        files[config] = toml_blob(
+            _only_settings(read_or_note(tree, config, notes)), notes, _ADDED_TO
+        )
     files |= copy_files(tree, lambda path, name: path == LOCK or is_package(name))
     lock = update_lock or LOCK not in files
     spec = {
@@ -219,20 +210,20 @@ def _projects(
         if len(settings) >= MAX_PROJECTS:
             notes.append(f"{folder[:200]}: not read, there are too many projects")
             break
-        raw = _read(tree, manifest, notes)
+        raw = read_or_note(tree, manifest, notes)
         settings[folder], project = _settings(tree, folder, raw)
         if project is not None:
             projects[folder] = project
-            table = _table(raw, "project")
+            table = table_in(raw, "project")
             if settings[folder]["project"]["version"] == UNKNOWN_VERSION and (
                 "version" not in table or "version" in _dynamic(table)
             ):
                 unversioned.add(_normal(project.name))
             where = folder or "the project"
             notes += [f"{where}: could not be read without running it: {x}" for x in project.unread]
-        uv = _table(raw, "tool", "uv")
+        uv = table_in(raw, "tool", "uv")
         if not folder:
-            todo += _members(paths, _table(uv, "workspace"), notes)
+            todo += _members(paths, table_in(uv, "workspace"), notes)
         todo += [
             posixpath.normpath(posixpath.join(folder, source["path"]))
             for _, source in _sources(uv)
@@ -274,11 +265,11 @@ def _members(paths: frozenset[str], workspace: Mapping[str, Any], notes: list[st
 def _settings(
     tree: TreeReader, folder: str, raw: dict[str, Any]
 ) -> tuple[dict[str, Any], Project | None]:
-    build = _table(raw, "build-system")
+    build = table_in(raw, "build-system")
     result: dict[str, Any] = {
         "build-system": {k: build[k] for k in ("requires", "build-backend") if k in build}
     }
-    table = _table(raw, "project")
+    table = table_in(raw, "project")
     project = None
     if table or folder:  # else the root is only that of a workspace
         project = read_project(tree, folder, raw)
@@ -293,8 +284,8 @@ def _settings(
         if "optional-dependencies" in dynamic:
             found["optional-dependencies"] = {k: v for k, v in by_extra.items() if k}
         result["project"] = found
-    result["dependency-groups"] = _table(raw, "dependency-groups")
-    result["tool"] = {"uv": _only_settings(_table(raw, "tool", "uv"))}
+    result["dependency-groups"] = table_in(raw, "dependency-groups")
+    result["tool"] = {"uv": _only_settings(table_in(raw, "tool", "uv"))}
     # A `[build-system]` makes a package of a project, even an empty one.
     return {name: value for name, value in result.items() if value}, project
 
@@ -303,23 +294,9 @@ def _only_settings(table: Mapping[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in table.items() if name in _SETTINGS}
 
 
-def _read(tree: TreeReader, path: str, notes: list[str]) -> dict[str, Any]:
-    try:
-        return read_toml(tree, path)
-    except UnusableTomlError as exc:
-        notes.append(str(exc))
-        return {}
-
-
-def _table(value: Any, *keys: str) -> dict[str, Any]:
-    for key in keys:
-        value = value.get(key) if isinstance(value, dict) else None
-    return value if isinstance(value, dict) else {}
-
-
 def _sources(uv: Mapping[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
     """`[tool.uv.sources]`: a package has one source, or a list of them with markers."""
-    for name, value in _table(uv, "sources").items():
+    for name, value in table_in(uv, "sources").items():
         for source in value if isinstance(value, list) else [value]:
             if isinstance(source, dict):
                 yield name, source
@@ -336,70 +313,13 @@ def _from_git(
 ) -> Iterator[str]:
     for table in settings.values():
         yield from (
-            name for name, source in _sources(_table(table, "tool", "uv")) if "git" in source
+            name for name, source in _sources(table_in(table, "tool", "uv")) if "git" in source
         )
-        uv = _table(table, "tool", "uv")
-        lists = [*_table(table, "dependency-groups").values(), *(uv.get(x) for x in _REQUIREMENTS)]
+        uv = table_in(table, "tool", "uv")
+        lists = [
+            *table_in(table, "dependency-groups").values(),
+            *(uv.get(x) for x in _REQUIREMENTS),
+        ]
         lines = [x for each in lists if isinstance(each, list) for x in each]
         yield from from_git([x for x in lines if isinstance(x, str)], {})
     yield from from_git([], projects)
-
-
-# --- writing TOML --------------------------------------------------------------------------------
-
-
-def _blob(table: Mapping[str, Any], notes: list[str]) -> FileBlob:
-    try:
-        text = "\n".join([*_toml(table, ""), ""])
-    except RecursionError:
-        notes.append("the settings of uv are nested too deeply")
-        text = ""
-    except ValueError:  # a number too long to write
-        notes.append("the settings of uv have a number that is too large")
-        text = ""
-    return FileBlob(mode="100644", data=text.encode())
-
-
-def _toml(table: Mapping[str, Any], at: str) -> Iterator[str]:
-    """A table and those in it. uv is told more by adding `[[...]]` at the end of the file, so the
-    lists of tables are written like that too."""
-    later = []
-    for key, value in table.items():
-        if isinstance(value, dict) or (value and _is_tables(value) and key in _ADDED_TO):
-            later.append((f"{at}{_key(key)}", value))
-        elif value != [] or key not in _ADDED_TO:
-            yield f"{_key(key)} = {_value(value)}"
-    for name, value in later:
-        for each in value if isinstance(value, list) else [value]:
-            yield f"[[{name}]]" if isinstance(value, list) else f"[{name}]"
-            yield from _toml(each, f"{name}.")
-
-
-_ADDED_TO: Final = ("dependency-metadata",)
-
-
-def _is_tables(value: Any) -> bool:
-    return isinstance(value, list) and all(isinstance(each, dict) for each in value)
-
-
-def _key(text: str) -> str:
-    return text if re.fullmatch(r"[A-Za-z0-9_-]+", text) else _string(text)
-
-
-def _string(text: str) -> str:
-    """A string of JSON is one of TOML, if it has the characters themselves (but DEL)."""
-    return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007F")
-
-
-def _value(value: Any) -> str:
-    if isinstance(value, dict):
-        return "{" + ", ".join(f"{_key(k)} = {_value(v)}" for k, v in value.items()) + "}"
-    if isinstance(value, list):
-        return "[" + ", ".join(map(_value, value)) + "]"
-    if isinstance(value, str):
-        return _string(value)
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, datetime.date | datetime.time):
-        return value.isoformat()
-    return repr(value)  # a number

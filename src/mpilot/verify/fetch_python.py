@@ -2,8 +2,8 @@
 
 `pip_fetch.py` does it, in the container: it downloads what the install command asks for, and
 what the source packages among it need to be built, and runs nothing. The install then builds
-and installs from those files (`before`). uv has a fetch of its own (`fetch_uv.py`), Poetry and
-PDM have none yet (P2-22d).
+and installs from those files (`before`). uv and Poetry have a fetch of their own (`fetch_uv.py`,
+`fetch_poetry.py`), PDM has none yet (P2-22i).
 
 A project of the repository (`-e .`) is there with its build settings and a PKG-INFO that says
 what it depends on (`python_metadata.py`), and none of its code.

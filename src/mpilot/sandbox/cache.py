@@ -14,13 +14,14 @@ command cannot move them).
 
 What the cache is trusted for. An install container runs package install scripts and writes
 the cache, so a later run that reads a run cache reads what that script left (not with npm, pnpm,
-yarn classic, pip and uv, where no script runs in the fetch: `verify/install.py`). The package
-managers check content hashes when they read (npm's cacache, the pnpm store), and so do we for
-pip's files (`pip-files`), but yarn's cache, the packages uv has unpacked and pnpm's unpacked
-plugins (`pnpm-config`) are not checked. pip's HTTP cache is not either, and older pips load it
-with `pickle`: the fetch of pip does not use it. That is why final verification never uses a run
-cache (§9.3, §9.5): it uses `CacheMode.FRESH`, or later (P3-13)
-`HASH_VERIFIED`, which this module does not implement.
+yarn classic, pip, uv and Poetry, where no script runs in the fetch: `verify/install.py`). The
+package managers check content hashes when they read (npm's cacache, the pnpm store), and so do we
+for pip's files (`pip-files`) and the index's answers for Poetry (`mpilot-answers`), but yarn's
+cache, the packages uv has unpacked, pnpm's unpacked plugins (`pnpm-config`) and what Poetry
+itself remembers of a package's metadata are not checked. pip's HTTP cache is not either, and
+older pips load it with `pickle`: the fetch of pip does not use it. That is why final verification
+never uses a run cache (§9.3, §9.5): it uses `CacheMode.FRESH`, or later (P3-13) `HASH_VERIFIED`,
+which this module does not implement.
 
 The host never opens files in a cache except through the contained walker (`HostWorkspace` over
 the cache directory, metadata only), the same rule as for workspaces (§9.5).

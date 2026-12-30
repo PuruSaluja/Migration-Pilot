@@ -94,6 +94,14 @@ def read_toml(tree: TreeReader, path: str) -> dict[str, Any]:
         raise UnusableTomlError(f"{path}, it is not valid TOML") from exc
 
 
+def read_or_note(tree: TreeReader, path: str, notes: list[str]) -> dict[str, Any]:
+    try:
+        return read_toml(tree, path)
+    except UnusableTomlError as exc:
+        notes.append(str(exc))
+        return {}
+
+
 def _with_marker(requirement: str, condition: str) -> str:
     parsed = Requirement(requirement)
     markers = [f"({parsed.marker})"] if parsed.marker else []
@@ -114,11 +122,11 @@ def read_project(tree: TreeReader, folder: str, pyproject: dict[str, Any] | None
         project.unread.append(str(exc))
     if not _NAME.fullmatch(project.name):
         project.name = "project"
-    table = _table(pyproject, "project")
+    table = table_in(pyproject, "project")
     cfg = _setup_cfg(tree, folder, project)
     code = _setup_py(tree, folder)
     dynamic = _strings(table.get("dynamic"))
-    from_files = _table(pyproject, "tool", "setuptools", "dynamic")
+    from_files = table_in(pyproject, "tool", "setuptools", "dynamic")
 
     metadata = cfg.get("metadata", {})
     for name in (table.get("name"), metadata.get("name"), code.get("name")):
@@ -143,7 +151,7 @@ def read_project(tree: TreeReader, folder: str, pyproject: dict[str, Any] | None
     elif "dependencies" in dynamic:
         project.unread.append("the dependencies of pyproject.toml are `dynamic`")
     elif not (cfg or code) or any(
-        _table(pyproject, "tool", *keys) for keys in (("poetry",), ("flit", "metadata"))
+        table_in(pyproject, "tool", *keys) for keys in (("poetry",), ("flit", "metadata"))
     ):
         project.unread.append("no dependencies in `[project]` of pyproject.toml")
 
@@ -240,7 +248,8 @@ def _is_small_toml(text: str) -> bool:
     )
 
 
-def _table(value: Any, *keys: str) -> dict[str, Any]:
+def table_in(value: Any, *keys: str) -> dict[str, Any]:
+    """The table under `keys`; an empty one if there is none."""
     for key in keys:
         value = value.get(key) if isinstance(value, dict) else None
     return value if isinstance(value, dict) else {}
