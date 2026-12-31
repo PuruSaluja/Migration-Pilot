@@ -4,12 +4,18 @@
 Phase 3: Deterministic path (B0, B1) (Phase 2 gate passed 2026-12-27)
 
 ## Next task
-[SONNET] P3-07: bump with npm, including family bumps (see its row). P2-22j (corepack) is due before P3-08. P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o and P2-22f can run any time.
+[OPUS] P2-22j: repositories that let corepack download yarn (see its row). Due before P3-08 (bump with pnpm and yarn). P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o and P2-22f can run any time.
 
 ## In progress
 (none)
 
 ## Done
+- P3-07 (2026-12-31): the version bump with npm (FR-8). New `verify/bump.py` (`bump`, `meets`, `BumpError`) and the PLANNED handler `bump_dependencies`, which ends in `phase_ref(BUMPED)` in the checkpoint; docs/architecture.md; no SPEC change. Ran on Sonnet 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
+  - `test_bump_docker.py`, real npm in the sandbox with a stand-in registry: react, react-dom, `@types/react` and a workspace move from 17 to 18 with the lockfile; a target of `18.2` gets 18.2.0; a peer conflict escalates with npm's ERESOLVE.
+  - The handler runs once a run reaches PLANNED. Nothing gets a run there yet (BASELINE_OK has no handler); P3-18 wires B0 and B1.
+  - **Choices the owner may want to flip:** (1) family members the repository already lists move too (react, next, vitest, jest), nothing is added; (2) a range keeps its `^` or `~`, and becomes the bare target only if npm would otherwise pick a version the target does not allow; (3) a pinned version with a short target becomes `18`, which floats within 18; (4) a peer range is widened (`^17 || ^18`) if the same package is also a dependency there, else replaced.
+  - Not done here: replacing one library with another is refused (exit 2), and a deprecation goal changes no version; H8 does not yet look at a repository's own `.npmrc` with `legacy-peer-deps` or `force` (P4-13), so such a repository can bump past a peer conflict, with only `npm ls` warnings in the log.
+  - Checks: ruff, format, mypy --strict (116 files) clean; full suite 270 + 97 + 6,758 passed, 1 skipped, with the network tests on.
 - P2-22e (2026-12-31): no command can get a network any more, and packages that download something while they install are named and can be allowed (SPEC §9.3, NFR-6, §11.3). `NetworkMode` and the `network` argument of `Sandbox.exec` are gone; only `fetch` has a network. New `verify/downloads.py`, `node_downloads.js` (runs among the install scripts) and `node_get.js` (our downloader), setting `sandbox.allow_downloads` (empty by default); SPEC §9.3 + §20 row, docs/architecture.md, docs/decisions.md. Ran on Opus 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
   - Owner decision (2026-12-31): for an allowed package mpilot downloads the file itself, and the install starts over with it, still offline.
   - `test_downloads_docker.py`: npm, pnpm, yarn 1 and yarn 2 to 4 (`node_modules` and Plug'n'Play), against a stand-in for GitHub: not allowed is named and nothing is asked for; allowed gets its file; another package does not.

@@ -1,4 +1,4 @@
-"""The work of each state (P3-05c: INIT to BASELINE_OK, and the escalation report).
+"""The work of each state (INIT to BASELINE_OK, the bump, and the escalation report).
 
 A handler is run again from its start after a crash (`context.py`), so each is written to be:
 what it stores before its state change is either replaced (the run's fields) or found and used
@@ -19,7 +19,10 @@ from mpilot.orchestrator.base import EventKind, RunEvent
 from mpilot.orchestrator.bench import RunBench, in_thread
 from mpilot.orchestrator.context import Handler, RunContext, StepResult
 from mpilot.orchestrator.machine import goal_flags
+from mpilot.policy.gate import TreeReader
+from mpilot.vcs.base import phase_ref
 from mpilot.verify.baseline import run_baseline
+from mpilot.verify.bump import BumpError, bump
 from mpilot.verify.sandbox_io import UnreadableError
 
 type Ctx = RunContext[RunBench]
@@ -106,6 +109,43 @@ async def _run_baseline(ctx: Ctx) -> Baseline:
     return baseline
 
 
+async def bump_dependencies(ctx: Ctx) -> StepResult:
+    """PLANNED -> BUMPED, with a host snapshot of the result, or ESCALATED (FR-8)."""
+    run, bench, config = ctx.run, ctx.bench, ctx.bench.host.config
+    env = _environment(run)
+    if run.spec is None:
+        raise MpilotError(f"run {run.id} has no recorded migration")
+    detection = await bench.detect(run.request, env)
+    if detection.node is None or env.package_manager != "npm":
+        raise MpilotError(f"bumping with {env.package_manager} is not supported yet")
+    sandbox, workspace = await bench.sandbox(env)
+    ref = phase_ref(RunStatus.BUMPED)
+
+    async def record() -> TreeReader:
+        return bench.mirror.tree_reader((await bench.snapshot(ref)).commit)
+
+    began = ctx.clock.monotonic()
+    try:
+        done = await bump(
+            sandbox,
+            workspace,
+            detection,
+            bench.base_tree,
+            run.spec,
+            record=record,
+            allow_downloads=frozenset(config.sandbox.allow_downloads),
+        )
+    except BumpError as exc:
+        return StepResult(RunEvent.ESCALATE, str(exc), exc.category)
+    finally:
+        ctx.budget.record_sandbox_seconds(ctx.clock.monotonic() - began)
+    await bench.snapshot(ref)  # with the new lockfile
+    for change in done.changes:
+        ctx.publish(EventKind.LOG, {"level": "info", "message": change})
+    _warn(ctx, done.warnings)
+    return StepResult(RunEvent.BUMPED, changes={"latest_snapshot_ref": ref})
+
+
 async def write_report(ctx: Ctx) -> StepResult:
     """ESCALATED -> END_ESCALATED (FR-17): why, for the owner. P5-14 adds the failing tests, the
     hypotheses and the budget."""
@@ -134,5 +174,6 @@ HANDLERS: Final[Mapping[RunStatus, Handler[RunBench]]] = {
     RunStatus.INIT: intake_repository,
     RunStatus.CLONED: detect_environment,
     RunStatus.ENV_DETECTED: measure_baseline,
+    RunStatus.PLANNED: bump_dependencies,
     RunStatus.ESCALATED: write_report,
 }

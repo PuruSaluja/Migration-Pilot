@@ -47,9 +47,10 @@ from mpilot.models.artifacts import EscalationReport
 from mpilot.models.state import BudgetState
 from mpilot.models.store import SqliteRunStore
 from mpilot.orchestrator import handlers as h
-from mpilot.orchestrator.base import CallEstimate, EventKind
+from mpilot.orchestrator.base import CallEstimate, EventKind, RunEvent
 from mpilot.orchestrator.bench import Host, RunBench, in_thread, run_cache_key
 from mpilot.orchestrator.budget import RunBudget
+from mpilot.orchestrator.context import StepResult
 from mpilot.orchestrator.machine import RunDriver
 from mpilot.orchestrator.wiring import build_driver, require_runs_filesystem
 from mpilot.sandbox.base import SandboxSpec
@@ -59,6 +60,7 @@ from mpilot.testing.infra_doubles import FakeDriver, FakeSandbox
 from mpilot.vcs.base import RepoRef, attempt_ref, phase_ref
 from mpilot.vcs.intake import IntakeResult, intake
 from mpilot.vcs.mirror import HostMirror
+from mpilot.verify.bump import BumpError, BumpResult
 from mpilot.verify.sandbox_io import UnreadableError
 
 BUDGETS = d.Budgets(
@@ -929,3 +931,68 @@ def test_nobody_can_call_a_model_uncounted() -> None:
 
 
 SAMPLE_ESTIMATE = CallEstimate.model_construct()
+
+
+# ---------------------------------------------------------------- PLANNED to BUMPED (P3-07)
+
+
+def at_planned(world: World, monkeypatch: pytest.MonkeyPatch, outcome: object) -> list[Any]:
+    """Takes a run through the states that have no handler yet, and replaces the bump: it
+    writes a new manifest, asks for a commit of it, then writes what npm would."""
+
+    async def analyzed(ctx: Any) -> StepResult:
+        return StepResult(RunEvent.ANALYZED)
+
+    async def planned(ctx: Any) -> StepResult:
+        return StepResult(RunEvent.PLANNED)
+
+    world.handlers |= {S.BASELINE_OK: analyzed, S.ANALYZED: planned}
+    seen: list[Any] = []
+
+    async def fake(sb: Any, ws: Any, detection: Any, tree: Any, spec: Any, **kw: Any) -> BumpResult:
+        root = world.runs / next(world.runs.iterdir()).name / "workspace"
+        (root / "package.json").write_text('{"bumped": true}')
+        committed = await kw["record"]()
+        seen.append((committed.read_text("package.json"), spec, kw["allow_downloads"]))
+        if isinstance(outcome, BaseException):
+            raise outcome
+        (root / "package-lock.json").write_text('{"new": true}')
+        return BumpResult(("jest 29 -> 30 (package.json)",), ("mind the gap",))
+
+    monkeypatch.setattr(h, "bump", fake)
+    return seen
+
+
+def test_the_bump_ends_in_a_snapshot_named_in_the_checkpoint(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = at_planned(world, monkeypatch, None)
+    run_id = world.start()
+    assert world.drive(run_id) is S.END_ERROR  # BUMPED has no handler yet
+    assert "BUMPED" in world.reason(run_id)
+    [(manifest, spec, allowed)] = seen
+    assert manifest == '{"bumped": true}'
+    assert [p.name for p in spec.packages] == ["jest"]
+    assert allowed == frozenset({"electron"})
+    last = world.store.latest_checkpoint(run_id)
+    assert last is not None
+    assert last.latest_snapshot_ref == "refs/mpilot/phase/bumped"
+    mirror = HostMirror.open(
+        world.runs / run_id / "mirror", cast(str, world.store.get_run(run_id).base_sha)
+    )
+    files = mirror.read_tree(last.latest_snapshot_ref)
+    assert files["package.json"].data == b'{"bumped": true}'
+    assert files["package-lock.json"].data == b'{"new": true}'  # as it was after the bump
+    assert {"jest 29 -> 30 (package.json)", "mind the gap"} <= {*world.logged(run_id)}
+
+
+def test_a_bump_that_cannot_be_done_is_escalated(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conflict = BumpError(FailureCategory.TRANSITIVE_INCOMPAT, "ERESOLVE: widget wants react 17")
+    at_planned(world, monkeypatch, conflict)
+    run_id = world.start()
+    assert world.drive(run_id) is S.END_ESCALATED
+    report = (world.runs / run_id / "report.md").read_text()
+    assert "TRANSITIVE_INCOMPAT" in report
+    assert "widget wants react 17" in report
