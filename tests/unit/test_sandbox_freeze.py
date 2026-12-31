@@ -21,7 +21,6 @@ import docker
 import pytest
 from docker.errors import APIError
 from docker_helpers import (  # noqa: F401  (fixtures are used by name)
-    NONE,
     Runner,
     alive,
     client,
@@ -149,9 +148,7 @@ SPINNER = (
 def _start_spinner(box: sb.Sandbox, workspace: Path, run: Runner) -> None:
     """A process that keeps running after its exec has returned, bumping a counter in the
     workspace as fast as it can."""
-    started = run(
-        box.exec(["sh", "-c", f"sh -c '{SPINNER}' >/dev/null 2>&1 &"], network=NONE, timeout_s=30)
-    )
+    started = run(box.exec(["sh", "-c", f"sh -c '{SPINNER}' >/dev/null 2>&1 &"], timeout_s=30))
     assert started.exit_code == 0
     _wait_advancing(workspace)
 
@@ -209,7 +206,7 @@ def test_while_frozen_no_sandbox_process_runs(
         else:
             assert alive(box, run) == []  # killed and gone; init and the main process remain
             assert _count(workspace) == second
-        assert run(box.exec(["echo", "ok"], network=NONE, timeout_s=30)).stdout_tail == "ok\n"
+        assert run(box.exec(["echo", "ok"], timeout_s=30)).stdout_tail == "ok\n"
     finally:
         run(box.destroy())
 
@@ -232,7 +229,7 @@ def test_kill_all_keeps_the_container_alive_after_a_restart(
 
         run(freeze_once())
         assert inspect(client, box)["State"]["Running"] is True
-        assert run(box.exec(["echo", "ok"], network=NONE, timeout_s=30)).stdout_tail == "ok\n"
+        assert run(box.exec(["echo", "ok"], timeout_s=30)).stdout_tail == "ok\n"
     finally:
         run(box.destroy())
 
@@ -269,16 +266,16 @@ def test_exec_refuses_while_frozen(sandbox: sb.Sandbox, run: Runner) -> None:
     async def scenario() -> None:
         async with sandbox.frozen():
             with pytest.raises(RuntimeError, match="frozen"):
-                await sandbox.exec(["true"], network=NONE, timeout_s=10)
+                await sandbox.exec(["true"], timeout_s=10)
 
     run(scenario())
-    assert run(sandbox.exec(["echo", "ok"], network=NONE, timeout_s=30)).stdout_tail == "ok\n"
+    assert run(sandbox.exec(["echo", "ok"], timeout_s=30)).stdout_tail == "ok\n"
 
 
 @pytest.mark.docker
 def test_frozen_refuses_while_a_command_runs(sandbox: sb.Sandbox, run: Runner) -> None:
     async def scenario() -> None:
-        task = asyncio.create_task(sandbox.exec(["sleep", "3"], network=NONE, timeout_s=30))
+        task = asyncio.create_task(sandbox.exec(["sleep", "3"], timeout_s=30))
         await asyncio.sleep(1)
         with pytest.raises(RuntimeError, match="running"):
             async with sandbox.frozen():
@@ -379,7 +376,7 @@ def test_host_and_sandbox_see_each_others_writes_immediately(
                     ws.write_text(rel, content, create=create)
 
         def cat(rel: str) -> str:
-            res = run(box.exec(["cat", f"/workspace/{rel}"], network=NONE, timeout_s=30))
+            res = run(box.exec(["cat", f"/workspace/{rel}"], timeout_s=30))
             assert res.exit_code == 0, res.stderr_tail
             return res.stdout_tail
 
@@ -394,7 +391,7 @@ def test_host_and_sandbox_see_each_others_writes_immediately(
 
         # The other way: sandbox writes, the host reads at once, under freeze.
         script = "echo from-sandbox > /workspace/c.txt; printf more >> /workspace/a.txt"
-        assert run(box.exec(["sh", "-c", script], network=NONE, timeout_s=30)).exit_code == 0
+        assert run(box.exec(["sh", "-c", script], timeout_s=30)).exit_code == 0
 
         async def host_reads() -> tuple[str, str, list[str]]:
             async with box.frozen():
@@ -420,7 +417,7 @@ def test_a_symlink_planted_by_the_sandbox_is_refused_by_the_host(
     outside = tmp_path / "outside-secret.txt"
     outside.write_text("SECRET\n")
     plant = f"ln -s {outside} /workspace/leak && ln -s {tmp_path} /workspace/dir"
-    assert run(sandbox.exec(["sh", "-c", plant], network=NONE, timeout_s=30)).exit_code == 0
+    assert run(sandbox.exec(["sh", "-c", plant], timeout_s=30)).exit_code == 0
     ws = HostWorkspace(workspace, sandbox=sandbox)
 
     async def scenario() -> None:
@@ -441,7 +438,7 @@ def test_a_symlink_planted_by_the_sandbox_is_refused_by_the_host(
 
 
 def _status(box: sb.Sandbox, run: Runner) -> dict[str, str]:
-    res = run(box.exec(["cat", "/proc/self/status"], network=NONE, timeout_s=30))
+    res = run(box.exec(["cat", "/proc/self/status"], timeout_s=30))
     rows = (ln.partition(":") for ln in res.stdout_tail.splitlines())
     return {k.strip(): v.strip() for k, _, v in rows}
 
@@ -468,7 +465,7 @@ def test_the_hardening_holds_inside_the_container(
         assert status["NoNewPrivs"] == "1"
 
         def sh(script: str) -> sb.ExecResult:
-            return run(box.exec(["sh", "-c", script], network=NONE, timeout_s=30))
+            return run(box.exec(["sh", "-c", script], timeout_s=30))
 
         # Read-only root: every top-level directory but the writable mounts refuses writes.
         probe = (
@@ -543,7 +540,7 @@ def test_a_cancelled_thaw_never_leaves_the_sandbox_marked_frozen(
         assert sandbox.is_frozen is False  # at once, while the container is still paused
         with pytest.raises(RuntimeError, match="frozen"):
             ws.write_text("x.txt", "x", create=True)
-        res = await sandbox.exec(["echo", "ok"], network=NONE, timeout_s=30)  # waits for thaw
+        res = await sandbox.exec(["echo", "ok"], timeout_s=30)  # waits for thaw
         return res.stdout_tail
 
     assert run(scenario()) == "ok\n"
@@ -569,7 +566,7 @@ def test_a_failed_unpause_leaves_the_sandbox_broken_not_frozen(
         run(_frozen_body(sandbox))
     assert sandbox.is_frozen is False
     with pytest.raises(RuntimeError, match="broken"):
-        run(sandbox.exec(["true"], network=NONE, timeout_s=10))
+        run(sandbox.exec(["true"], timeout_s=10))
     with pytest.raises(RuntimeError, match="broken"):
         run(_frozen_body(sandbox))
     with pytest.raises(RuntimeError, match="frozen"):
@@ -599,7 +596,7 @@ def test_a_freeze_cancelled_while_pausing_is_undone(
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        res = await sandbox.exec(["echo", "ok"], network=NONE, timeout_s=30)
+        res = await sandbox.exec(["echo", "ok"], timeout_s=30)
         return res.stdout_tail
 
     assert run(scenario()) == "ok\n"
@@ -631,16 +628,16 @@ def test_no_exec_can_start_while_a_freeze_is_being_entered(
         async def freeze_and_check() -> None:
             async with sandbox.frozen():
                 with pytest.raises(RuntimeError, match="frozen"):
-                    await sandbox.exec(["true"], network=NONE, timeout_s=10)
+                    await sandbox.exec(["true"], timeout_s=10)
                 await asyncio.sleep(0.5)
 
         task = asyncio.create_task(freeze_and_check())
         await asyncio.sleep(0.3)  # freezing, not yet paused
         with pytest.raises(RuntimeError, match="frozen"):
-            await sandbox.exec(["echo", "early"], network=NONE, timeout_s=30)
+            await sandbox.exec(["echo", "early"], timeout_s=30)
         await task
         assert seen == []  # nothing ran while freezing or frozen
-        res = await sandbox.exec(["echo", "ok"], network=NONE, timeout_s=30)
+        res = await sandbox.exec(["echo", "ok"], timeout_s=30)
         return res.stdout_tail
 
     assert run(scenario()) == "ok\n"
@@ -665,7 +662,7 @@ def test_a_twice_cancelled_exec_finishes_its_kill_before_any_freeze(
 
     async def scenario() -> None:
         task = asyncio.create_task(
-            sandbox.exec(["sh", "-c", "sleep 310 & sleep 311 & wait"], network=NONE, timeout_s=600)
+            sandbox.exec(["sh", "-c", "sleep 310 & sleep 311 & wait"], timeout_s=600)
         )
         await asyncio.sleep(1.5)
         task.cancel()
@@ -743,11 +740,7 @@ def test_a_zombie_leader_with_live_threads_is_stopped_too(
     shutil.copy2(zombie_leader, workspace / "zleader")
     box = _box(client, run_id, image, workspace, run, mechanism=mechanism)
     try:
-        started = run(
-            box.exec(
-                ["sh", "-c", "/workspace/zleader >/dev/null 2>&1 &"], network=NONE, timeout_s=30
-            )
-        )
+        started = run(box.exec(["sh", "-c", "/workspace/zleader >/dev/null 2>&1 &"], timeout_s=30))
         assert started.exit_code == 0
         _wait_advancing(workspace)
 
@@ -794,7 +787,7 @@ def test_a_pause_landing_after_the_freeze_was_cancelled_is_still_undone(
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        res = await sandbox.exec(["echo", "ok"], network=NONE, timeout_s=30)
+        res = await sandbox.exec(["echo", "ok"], timeout_s=30)
         return res.stdout_tail
 
     assert run(scenario()) == "ok\n"
@@ -842,7 +835,7 @@ def test_a_freeze_waits_for_a_restart_whose_exec_was_cancelled(
     monkeypatch.setattr(sandbox, "_find_main_pid", slow_find)
 
     async def scenario() -> None:
-        task = asyncio.create_task(sandbox.exec(["sleep", "312"], network=NONE, timeout_s=1))
+        task = asyncio.create_task(sandbox.exec(["sleep", "312"], timeout_s=1))
         await asyncio.sleep(1.8)  # timed out; the restart is under way
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -876,7 +869,7 @@ def test_a_freeze_waits_for_a_restart_after_the_sandbox_died_under_a_cancelled_e
     monkeypatch.setattr(sandbox, "_find_main_pid", slow_find)
 
     async def scenario() -> None:
-        task = asyncio.create_task(sandbox.exec(["sleep", "313"], network=NONE, timeout_s=600))
+        task = asyncio.create_task(sandbox.exec(["sleep", "313"], timeout_s=600))
         await asyncio.sleep(1.0)
         await asyncio.to_thread(client.api.kill, sandbox.container_id)  # the sandbox dies
         await asyncio.sleep(1.0)  # exec noticed and is restarting (slow main-pid lookup)

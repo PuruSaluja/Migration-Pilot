@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
-from docker_helpers import NONE, Runner, client, run, run_id  # noqa: F401
+from docker_helpers import Runner, client, run, run_id  # noqa: F401
 from test_fetch_docker import blobs, box, in_cache, workspace  # noqa: F401
 from test_fetch_pip_docker import INDEX, PYPROJECT, RAN, metadata, sdist, source, wheel
 from test_fetch_uv_docker import ASKS, OLD, SERVED
@@ -146,7 +146,7 @@ def test_source_packages_are_built_only_without_the_network(
         assert in_cache(box) == ""
         locks.append((workspace / "poetry.lock").read_bytes())
         files = {**files, **blobs({"poetry.lock": locks[-1]})}
-        run(box.exec(["rm", "-r", ".venv"], network=NONE, timeout_s=60)) if not update else None
+        run(box.exec(["rm", "-r", ".venv"], timeout_s=60)) if not update else None
 
     # `poetry lock` runs again in the install, and only that can know the version of `member`.
     assert [each.replace(b'"9999"', b'"1.0"') for each in fetched] == [locks[0], locks[2]]
@@ -155,11 +155,11 @@ def test_source_packages_are_built_only_without_the_network(
 
     code = "import new, old, asks, dep, extra, member, project; "
     code += "print(new.built, old.built, asks.built, member.built, project.built)"
-    said = run(box.exec([".venv/bin/python", "-c", code], network=NONE, timeout_s=30))
+    said = run(box.exec([".venv/bin/python", "-c", code], timeout_s=30))
     assert said.stdout_tail.split() == ["True"] * 5, said
-    ran = run(box.exec(["cat", "/tmp/ran"], network=NONE, timeout_s=30)).stdout_tail  # noqa: S108
+    ran = run(box.exec(["cat", "/tmp/ran"], timeout_s=30)).stdout_tail  # noqa: S108
     assert {"new", "old", "asks", "member", "p"} <= set(ran.split())
-    left = run(box.exec(["sh", "-c", "ls -d /tmp/tmp.*"], network=NONE, timeout_s=30))
+    left = run(box.exec(["sh", "-c", "ls -d /tmp/tmp.*"], timeout_s=30))
     assert left.exit_code != 0, left.stdout_tail  # the copy of the cache is gone
 
 
@@ -197,7 +197,7 @@ def test_plugins_run_only_without_the_network(
 ) -> None:
     code = "from importlib.metadata import distributions as d\n"
     code += "for x in d(): print(x.name, x.version)"
-    said = run(box.exec([_PYTHON, "-I", "-c", code], network=NONE, timeout_s=30)).stdout_tail
+    said = run(box.exec([_PYTHON, "-I", "-c", code], timeout_s=30)).stdout_tail
     served = {"plug/plug-1.0-py3-none-any.whl": wheel("plug", more=PLUGIN)}
     # Poetry looks up all that it consists of, to install a plugin that fits.
     for name, version in map(str.split, said.splitlines()):
@@ -217,7 +217,7 @@ def test_plugins_run_only_without_the_network(
         got = run(install(box, HostWorkspace(workspace, sandbox=box), env, tree))
         assert got.exit_code == 0, got.stdout_tail + got.stderr_tail
         assert in_cache(box) == ""
-    ran = run(box.exec(["cat", "/tmp/ran"], network=NONE, timeout_s=30)).stdout_tail  # noqa: S108
+    ran = run(box.exec(["cat", "/tmp/ran"], timeout_s=30)).stdout_tail  # noqa: S108
     assert set(ran.split()) == {"plug"}
 
 
@@ -265,5 +265,5 @@ def test_a_lockfile_for_a_command_that_makes_none(
     assert got.stderr_tail.count("Creating virtualenv") == 1, got.stderr_tail
     assert "Creating virtualenv" in got.stderr_tail.partition("Skipping virtualenv creation")[2]
     code = "import unused; print(unused.built)"
-    said = run(box.exec([".venv/bin/python", "-c", code], network=NONE, timeout_s=30))
+    said = run(box.exec([".venv/bin/python", "-c", code], timeout_s=30))
     assert said.stdout_tail.split() == ["True"], said

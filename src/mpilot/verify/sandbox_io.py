@@ -14,7 +14,6 @@ from collections.abc import Callable
 from typing import Final
 
 from mpilot.core.errors import PathEscapeError
-from mpilot.core.types import NetworkMode
 from mpilot.models.artifacts import ArtifactRules, TreeSnapshot
 from mpilot.sandbox.base import ExecResult, Sandbox, Workspace
 
@@ -80,11 +79,10 @@ async def sh(
     sb: Sandbox,
     command: str,
     *,
-    network: NetworkMode = NetworkMode.NONE,
     env: dict[str, str] | None = None,
 ) -> ExecResult:
     """Run a shell command from the workspace root."""
-    return await sb.exec(["sh", "-c", command], network=network, timeout_s=STAGE_TIMEOUT_S, env=env)
+    return await sb.exec(["sh", "-c", command], timeout_s=STAGE_TIMEOUT_S, env=env)
 
 
 async def remove(sb: Sandbox, name: str) -> None:

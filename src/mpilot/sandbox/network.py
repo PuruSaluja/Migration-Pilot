@@ -250,7 +250,7 @@ class ProxyHandle:
 
 @dataclass(frozen=True)
 class EgressSetup:
-    """What a sandbox driver needs to run `REGISTRY` commands."""
+    """What a sandbox driver needs for `fetch`."""
 
     manager: EgressProxyManager
     settings: SandboxSettings  # its `egress_allowlist` is what the proxy allows
@@ -278,7 +278,7 @@ def proxy_env(handle: ProxyHandle) -> dict[str, str]:
 
 @dataclass(frozen=True)
 class EgressRecord:
-    """What the proxy saw during one `REGISTRY` command."""
+    """What the proxy saw during one `fetch`."""
 
     proxy: ProxyHandle
     events: tuple[ProxyEvent, ...]

@@ -71,6 +71,7 @@ Proposal:
 
 Residual risk, documented: install lifecycle scripts can reach allowlisted registries.
 Implemented in P2-08a (2026-11-22): the concrete host list, narrow-only config, ECH refusal and two further documented risks (whole `github.com`, domain fronting) are in SPEC §9.3 and §20.
+P2-22 (2026-12-31): the install container no longer mounts the workspace and only fetches packages; no command that runs code of others can get a network (SPEC §9.3).
 P2-08b (2026-11-22): the proxy does no DNS; the host resolves the allowlisted names when it starts the proxy (gVisor has no Docker DNS), see SPEC §9.3 and §20.
 
 **A8 [SPEC] Knowledge fetches happen on the host.**

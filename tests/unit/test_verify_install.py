@@ -15,7 +15,6 @@ from typing import Any
 import pytest
 import yaml
 
-from mpilot.core.types import NetworkMode
 from mpilot.detect.env import DetectOverrides, detect_env
 from mpilot.models.artifacts import FileBlob
 from mpilot.sandbox.base import ExecResult
@@ -70,10 +69,9 @@ def test_a_repository_with_a_lockfile() -> None:
     [(argv, _, hosts)] = box.fetches
     assert "ci" in argv
     assert hosts == NPM_HOSTS
-    [((_, _, command), network)] = box.execs
+    [(_, _, command)] = box.execs
     assert command.endswith("; npm ci")
     assert "npm_config_offline=true" in command
-    assert network is NetworkMode.NONE
     assert ws.files["package-lock.json"].data == LOCK
     assert got.exit_code == 0
     assert got.duration_s == 2.0  # both parts
@@ -89,7 +87,7 @@ def test_the_first_lockfile_and_a_new_one_go_into_the_workspace(name: str) -> No
     box = FakeSandbox(result=result(), fetched={name: b"new"})
     _, box, ws = installed({"package.json": MANIFEST, name: LOCK}, box, update_lock=True)
     assert "install" in box.fetches[0][0]
-    assert box.execs[0][0][2].endswith("; npm install")
+    assert box.execs[0][2].endswith("; npm install")
     assert ws.files[name].data == b"new"
 
 
@@ -219,7 +217,7 @@ def test_the_owners_options_are_used_for_the_fetch_too() -> None:
     _, box, _ = installed(files, cmd="npm install --legacy-peer-deps")
     argv = box.fetches[0][0]
     assert argv.index("install") < argv.index("--legacy-peer-deps") < argv.index("--ignore-scripts")
-    assert box.execs[0][0][2].endswith("; npm install --legacy-peer-deps")
+    assert box.execs[0][2].endswith("; npm install --legacy-peer-deps")
 
     _, box, _ = installed(files, cmd="npm ci", update_lock=True)
     assert "install" in box.fetches[0][0]  # `ci` would refuse the old lockfile
@@ -340,9 +338,8 @@ def test_yarn_berry_installs_without_the_network() -> None:
     [(argv, _, hosts)] = box.fetches
     assert "/opt/yarn-berry/3.js" in argv
     assert hosts == NPM_HOSTS
-    [((_, _, command), network)] = box.execs
+    [(_, _, command)] = box.execs
     assert command.endswith("; yarn install --immutable")
-    assert network is NetworkMode.NONE
 
 
 def test_without_a_fetch_nothing_is_installed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -358,8 +355,7 @@ def test_other_pythons_install_without_the_network(name: str) -> None:
     files = {"pyproject.toml": b"[project]\nname='x'\nversion='1'\n", name: b"", "pytest.ini": b""}
     _, box, _ = installed(files)
     assert len(box.fetches) == 1
-    [(_, network)] = box.execs
-    assert network is NetworkMode.NONE
+    assert len(box.execs) == 1
 
 
 # --- pnpm ----------------------------------------------------------------------------------------
@@ -373,9 +369,8 @@ def test_pnpm_with_a_lockfile() -> None:
     assert argv[2].startswith(_GUARD)
     assert argv[5:] == ("fetch", "--ignore-scripts", "--ignore-pnpmfile")
     assert hosts == NPM_HOSTS
-    [((_, _, command), network)] = box.execs
+    [(_, _, command)] = box.execs
     assert command == f"{_BEFORE_PNPM}pnpm install --frozen-lockfile"
-    assert network is NetworkMode.NONE
 
 
 @pytest.mark.parametrize("files", [{}, {"pnpm-lock.yaml": PNPM_LOCK}], ids=["first", "bump"])
@@ -488,7 +483,7 @@ def test_plugins_are_kept_under_what_was_asked_for() -> None:
         manifest = json.dumps({**json.loads(MANIFEST), "pnpm": config}).encode()
         files = {"package.json": manifest, "pnpm-workspace.yaml": workspace}
         _, box, _ = installed({**files, "pnpm-lock.yaml": PNPM_LOCK})
-        script, command = box.fetches[0][0][2], box.execs[0][0][2]
+        script, command = box.fetches[0][0][2], box.execs[0][2]
         assert "@PLUGINS@" not in script + command
         kept = re.findall(r"/cache/pnpm-config/([0-9a-f]{64})'", script)
         assert ("pnpm-config" in script) is bool(kept)
@@ -530,9 +525,8 @@ def test_yarn_with_a_lockfile() -> None:
     assert argv[2].startswith(_GUARD)
     assert "process.env.YARN_IGNORE_PATH = '1'" in argv[2]
     assert argv[5:] == ("install", "--frozen-lockfile", "--ignore-scripts", "--non-interactive")
-    [((_, _, command), network)] = box.execs
+    [(_, _, command)] = box.execs
     assert command == f"{_BEFORE_YARN}yarn install --frozen-lockfile"
-    assert network is NetworkMode.NONE
 
 
 def test_yarn_that_writes_a_lockfile() -> None:

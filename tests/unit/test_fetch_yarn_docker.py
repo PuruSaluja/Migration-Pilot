@@ -10,7 +10,7 @@ from typing import Any
 
 import docker
 import pytest
-from docker_helpers import NONE, Runner, client, run, run_id  # noqa: F401
+from docker_helpers import Runner, client, run, run_id  # noqa: F401
 from test_fetch_docker import (  # noqa: F401
     REGISTRY,
     blobs,
@@ -121,7 +121,7 @@ def repository(
 
 
 def said(box: DockerSandbox, run: Runner, *cmd: str) -> str:  # noqa: F811
-    got = run(box.exec(cmd, network=NONE, timeout_s=60))
+    got = run(box.exec(cmd, timeout_s=60))
     assert got.exit_code == 0, got.stdout_tail + got.stderr_tail
     return str(got.stdout_tail)
 

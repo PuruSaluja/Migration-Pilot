@@ -21,7 +21,7 @@ from typing import Protocol, Self, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from mpilot.core.types import NetworkMode, RunId
+from mpilot.core.types import RunId
 from mpilot.models.artifacts import (
     ArtifactRules,
     DirEntry,
@@ -167,7 +167,7 @@ class FreezeMechanism(StrEnum):
 @runtime_checkable
 class Sandbox(Protocol):
     """One run's containers: a long-lived work container with no network, plus a short-lived
-    install container for each `REGISTRY` command (A7)."""
+    install container for each `fetch` (A7)."""
 
     @property
     def id(self) -> str: ...
@@ -193,17 +193,13 @@ class Sandbox(Protocol):
         self,
         argv: Sequence[str],
         *,
-        network: NetworkMode,
         timeout_s: int,
         cwd: str = "/workspace",
         env: Mapping[str, str] | None = None,
     ) -> ExecResult:
-        """Run one command.
+        """Run one command in the work container, which has no network at all: there is no way
+        to ask for one (only `fetch` has it).
 
-        - `NONE`: in the work container, which has no network at all.
-        - `REGISTRY`: in a fresh install container on the run's internal network, whose only
-          other member is the egress proxy. The container is destroyed, and verified gone,
-          before this returns.
         - `env` is checked with `sandbox_env_problems` and the driver's allowlist.
         - Disk use is polled during the command; past the limit it is killed (D6).
         - A timeout kills the command's process group and returns `timed_out=True`.
@@ -225,10 +221,12 @@ class Sandbox(Protocol):
     ) -> FetchResult:
         """Download packages, the only command with a network (§9.3 Fetch).
 
-        Runs `argv` in a fresh container that does not mount the workspace: its `/workspace`
-        is a new folder with `files`, which come from the mirror. The package cache is
-        writable. It reaches only those `hosts` that the configured allowlist has too. The
-        caller makes sure that `argv` runs no code of the repository or of a package.
+        Runs `argv` in a fresh install container on the run's internal network, whose only
+        other member is the egress proxy; it is destroyed, and verified gone, before this
+        returns. It does not mount the workspace: its `/workspace` is a new folder with
+        `files`, which come from the mirror. The package cache is writable. It reaches only
+        those `hosts` that the configured allowlist has too. The caller makes sure that
+        `argv` runs no code of the repository or of a package.
         `take` names files to bring back (regular ones; the rest of the folder is removed).
         Raises as `exec` does, and ValueError if none of `hosts` is allowed.
         """

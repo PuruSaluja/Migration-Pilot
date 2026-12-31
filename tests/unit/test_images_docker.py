@@ -10,7 +10,7 @@ from pathlib import Path
 
 import docker
 import pytest
-from docker_helpers import NONE, client, make_spec, run_id  # noqa: F401  (fixtures by name)
+from docker_helpers import client, make_spec, run_id  # noqa: F401  (fixtures by name)
 
 from mpilot.core.types import RunId
 from mpilot.sandbox import images as im
@@ -327,14 +327,14 @@ def test_an_image_works_as_a_hardened_work_container(
         box = await DockerDriver(client).create(make_spec(run_id, ref, workspace))
         try:
             for argv in (["rg", "--version"], ["git", "--version"], ["tree-sitter", "--version"]):
-                res = await box.exec(argv, network=NONE, timeout_s=60)
+                res = await box.exec(argv, timeout_s=60)
                 assert res.exit_code == 0, (argv, res.stderr_tail)
                 assert res.stderr_tail == "", (argv, res.stderr_tail)
             script = "echo hello > /workspace/f.txt && rg -c hello /workspace/f.txt"
-            res = await box.exec(["sh", "-c", script], network=NONE, timeout_s=60)
+            res = await box.exec(["sh", "-c", script], timeout_s=60)
             assert res.exit_code == 0, res
             assert res.stdout_tail.strip() == "1", res
-            res = await box.exec(["sh", "-c", "touch /usr/x"], network=NONE, timeout_s=60)
+            res = await box.exec(["sh", "-c", "touch /usr/x"], timeout_s=60)
             assert res.exit_code != 0, "the root filesystem is read-only"
         finally:
             await box.destroy()

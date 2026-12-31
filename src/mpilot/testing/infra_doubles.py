@@ -38,7 +38,6 @@ from mpilot.core.errors import (
 from mpilot.core.types import (
     AttemptId,
     LLMCallId,
-    NetworkMode,
     RunId,
     RunStatus,
     StepId,
@@ -165,7 +164,7 @@ class FakeSandbox:
             exit_code=0, stdout_tail="", stderr_tail="", duration_s=0.0, truncated=False
         )
     )
-    execs: list[tuple[tuple[str, ...], NetworkMode]] = field(default_factory=list)
+    execs: list[tuple[str, ...]] = field(default_factory=list)
     #: `fetch`: the calls, and the files it finds and its result (`result` unless given).
     fetches: list[tuple[tuple[str, ...], dict[str, FileBlob], frozenset[str]]] = field(
         default_factory=list
@@ -181,7 +180,6 @@ class FakeSandbox:
         self,
         argv: Sequence[str],
         *,
-        network: NetworkMode,
         timeout_s: int,
         cwd: str = "/workspace",
         env: Mapping[str, str] | None = None,
@@ -190,7 +188,7 @@ class FakeSandbox:
             raise RuntimeError("exec while frozen")
         if self.destroyed:
             raise RuntimeError("exec after destroy")
-        self.execs.append((tuple(argv), network))
+        self.execs.append(tuple(argv))
         return self.result
 
     async def fetch(

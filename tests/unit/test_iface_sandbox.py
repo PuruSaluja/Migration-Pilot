@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from mpilot.core.errors import PathEscapeError
-from mpilot.core.types import NetworkMode, RunId
+from mpilot.core.types import RunId
 from mpilot.models.artifacts import ArtifactRules, ExportManifest, FileBlob, TreeEntry
 from mpilot.sandbox import base as sb
 from mpilot.testing.infra_doubles import FakeDriver, FakeSandbox, MemoryWorkspace
@@ -134,15 +134,15 @@ def test_frozen_blocks_exec_and_is_not_reentrant() -> None:
         async with sandbox.frozen():
             assert sandbox.is_frozen
             with pytest.raises(RuntimeError, match="while frozen"):
-                await sandbox.exec(["true"], network=NetworkMode.NONE, timeout_s=5)
+                await sandbox.exec(["true"], timeout_s=5)
             with pytest.raises(RuntimeError, match="already frozen"):
                 async with sandbox.frozen():
                     pass
         assert not sandbox.is_frozen
-        await sandbox.exec(["true"], network=NetworkMode.NONE, timeout_s=5)
+        await sandbox.exec(["true"], timeout_s=5)
 
     asyncio.run(run())
-    assert sandbox.execs == [(("true",), NetworkMode.NONE)]
+    assert sandbox.execs == [("true",)]
 
 
 def test_frozen_releases_on_error() -> None:

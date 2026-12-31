@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
-from docker_helpers import NONE, Runner, client, run, run_id  # noqa: F401
+from docker_helpers import Runner, client, run, run_id  # noqa: F401
 from test_fetch_docker import blobs, box, in_cache, workspace  # noqa: F401
 from test_fetch_pip_docker import INDEX, PYPROJECT, RAN, metadata, sdist, source, wheel
 from test_fetch_poetry_docker import SERVED
@@ -116,18 +116,18 @@ def test_source_packages_are_built_only_without_the_network(
         assert in_cache(box) == ""
         locks.append((workspace / "pdm.lock").read_bytes())
         files = {**files, **blobs({"pdm.lock": locks[-1]})}
-        run(box.exec(["rm", "-r", ".venv"], network=NONE, timeout_s=60)) if not update else None
+        run(box.exec(["rm", "-r", ".venv"], timeout_s=60)) if not update else None
 
     assert locks[0] == locks[1] == locks[2]
     assert b"9999" not in locks[0]
 
     code = "import new, old, asks, flat, dep, extra, member, project; "
     code += "print(*(x.built for x in (new, old, asks, flat, member, project)))"
-    said = run(box.exec([".venv/bin/python", "-c", code], network=NONE, timeout_s=30))
+    said = run(box.exec([".venv/bin/python", "-c", code], timeout_s=30))
     assert said.stdout_tail.split() == ["True"] * 6, said
-    ran = run(box.exec(["cat", "/tmp/ran"], network=NONE, timeout_s=30)).stdout_tail  # noqa: S108
+    ran = run(box.exec(["cat", "/tmp/ran"], timeout_s=30)).stdout_tail  # noqa: S108
     assert {"new", "old", "asks", "flat", "member", "unused", "p", "script"} <= set(ran.split())
-    left = run(box.exec(["sh", "-c", "ls -d /tmp/tmp.*"], network=NONE, timeout_s=30))
+    left = run(box.exec(["sh", "-c", "ls -d /tmp/tmp.*"], timeout_s=30))
     assert left.exit_code != 0, left.stdout_tail  # PDM's own cache is gone
 
 
@@ -175,7 +175,7 @@ def test_plugins_run_only_without_the_network(
         got = run(install(box, HostWorkspace(workspace, sandbox=box), env, tree))
         assert got.exit_code == 0, got.stdout_tail + got.stderr_tail
         assert in_cache(box) == ""
-    ran = run(box.exec(["cat", "/tmp/ran"], network=NONE, timeout_s=30)).stdout_tail  # noqa: S108
+    ran = run(box.exec(["cat", "/tmp/ran"], timeout_s=30)).stdout_tail  # noqa: S108
     assert set(ran.split()) == {"plug"}
 
 
@@ -226,9 +226,9 @@ def test_a_lockfile_for_a_command_that_makes_none(
             "unused": "1.0",
         }
         files = {**files, **blobs({"pdm.lock": data})}
-        run(box.exec(["rm", "-r", ".venv"], network=NONE, timeout_s=60)) if not update else None
+        run(box.exec(["rm", "-r", ".venv"], timeout_s=60)) if not update else None
     code = "import unused; print(unused.built)"
-    said = run(box.exec([".venv/bin/python", "-c", code], network=NONE, timeout_s=30))
+    said = run(box.exec([".venv/bin/python", "-c", code], timeout_s=30))
     assert said.stdout_tail.split() == ["True"], said
 
 
@@ -263,5 +263,5 @@ def test_settings_that_need_another_cache(
     lock = workspace / ("pdm.lock" if poetry else "pylock.toml")
     assert b'name = "dep"' in lock.read_bytes()
     code = "import dep; print(dep.built)"
-    said = run(box.exec([".venv/bin/python", "-c", code], network=NONE, timeout_s=30))
+    said = run(box.exec([".venv/bin/python", "-c", code], timeout_s=30))
     assert said.stdout_tail.split() == ["False"], said

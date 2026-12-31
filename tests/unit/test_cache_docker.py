@@ -13,7 +13,6 @@ from pathlib import Path
 import docker
 import pytest
 from docker_helpers import (  # noqa: F401  (fixtures are used by name)
-    NONE,
     Runner,
     client,
     image,
@@ -70,7 +69,7 @@ def make(
 
 
 def sh(run: Runner, box: Sandbox, script: str, timeout_s: int = 60) -> tuple[int, str, str]:
-    res = run(box.exec(["sh", "-c", script], network=NONE, timeout_s=timeout_s))
+    res = run(box.exec(["sh", "-c", script], timeout_s=timeout_s))
     return res.exit_code, res.stdout_tail, res.stderr_tail
 
 
@@ -160,9 +159,7 @@ def test_a_command_cannot_move_the_cache_with_its_own_environment(
 ) -> None:
     box = make(driver, run, run_id, image, workspace, cache_key=KEY)
     with pytest.raises(ValueError, match="npm_config_cache"):
-        run(
-            box.exec(["true"], network=NONE, timeout_s=10, env={"npm_config_cache": "/workspace/c"})
-        )
+        run(box.exec(["true"], timeout_s=10, env={"npm_config_cache": "/workspace/c"}))
 
 
 def test_the_same_key_shares_a_cache_and_another_key_does_not(
@@ -342,11 +339,11 @@ def test_the_cache_counts_toward_the_disk_limit(
     box.disk_limit_bytes = 3 * MIB
     fill(workspace, 1 * MIB)
     fill(box.cache_dir, 1 * MIB)
-    ok = run(box.exec(["sleep", "1"], network=NONE, timeout_s=30))
+    ok = run(box.exec(["sleep", "1"], timeout_s=30))
     assert not ok.killed_disk_limit, "2 MiB in all is under 3 MiB"
 
     fill(box.cache_dir, 2 * MIB, "more")  # the cache alone is 3 MiB; the total 4 MiB
-    res = run(box.exec(["sleep", "30"], network=NONE, timeout_s=60))
+    res = run(box.exec(["sleep", "30"], timeout_s=60))
     assert res.killed_disk_limit
     assert res.exit_code == -1
     assert "workspace and package cache" in res.stderr_tail
@@ -361,7 +358,7 @@ def test_neither_the_workspace_nor_the_cache_alone_has_to_pass_the_limit(
     box.disk_limit_bytes = 3 * MIB
     fill(workspace, 2 * MIB)
     fill(box.cache_dir, 2 * MIB)  # each is under 3 MiB; together they are not
-    res = run(box.exec(["sleep", "30"], network=NONE, timeout_s=60))
+    res = run(box.exec(["sleep", "30"], timeout_s=60))
     assert res.killed_disk_limit
 
 

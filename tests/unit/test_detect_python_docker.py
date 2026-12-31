@@ -2,9 +2,9 @@
 
 For each tool (uv, Poetry, PDM, pip) a toy project is built in a real sandbox on the image the
 detector picks: its lockfile is generated, `detect_python` reads the files (as a mirror tree),
-and the detected commands run through the real install container and work container: the
-frozen install (through the egress proxy), the offline test command, the JUnit flag, and,
-after a dependency is added, the unfrozen install. This is what showed that Poetry only keeps
+and the detected commands run as in a baseline: `install` with the frozen one (its fetch goes
+through the egress proxy), the offline test command, the JUnit flag, and, after a dependency is
+added, `install` with the unfrozen one. This is what showed that Poetry only keeps
 its venv in the project if the setting is on `poetry lock` too, and that PDM in the image
 crashed (both found while writing this task).
 
@@ -18,20 +18,23 @@ from pathlib import Path
 
 import docker
 import pytest
-from docker_helpers import NONE, Runner, client, make_spec, run, run_id  # noqa: F401
+from docker_helpers import Runner, client, make_spec, run, run_id  # noqa: F401
 
 from mpilot.config import SandboxSettings
-from mpilot.core.types import NetworkMode, RunId
+from mpilot.core.types import RunId
+from mpilot.detect.env import detect_env
 from mpilot.detect.python import detect_python, junit_invocation
+from mpilot.models.artifacts import FileBlob
 from mpilot.sandbox import images as im
 from mpilot.sandbox.cache import cache_key
 from mpilot.sandbox.driver import DockerDriver, DockerSandbox
 from mpilot.sandbox.network import EgressProxyManager, EgressSetup, system_resolve
+from mpilot.sandbox.workspace import HostWorkspace
 from mpilot.testing.doubles import DictTree
+from mpilot.verify.install import install
 
 pytestmark = [pytest.mark.docker, pytest.mark.network]
 
-REGISTRY = NetworkMode.REGISTRY
 KEY = cache_key("python", {"pyproject.toml": b"toy"})
 BUILD = '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n'
 TEST_FILE = "import six\n\n\ndef test_toy() -> None:\n    assert six.PY3\n"
@@ -150,16 +153,32 @@ def test_the_detected_commands_install_test_and_relock_a_real_project(
     box = run(driver.create(make_spec(run_id, refs["python:3.11"], workspace, cache_key=KEY)))
     assert isinstance(box, DockerSandbox)
 
-    def sh(command: str, network: NetworkMode, timeout_s: int = 600) -> tuple[int, str]:
-        res = run(box.exec(["sh", "-c", command], network=network, timeout_s=timeout_s))
+    def sh(command: str) -> tuple[int, str]:
+        res = run(box.exec(["sh", "-c", command], timeout_s=600))
+        return res.exit_code, res.stdout_tail + res.stderr_tail
+
+    def installed(update_lock: bool) -> tuple[int, str]:
+        tree = tree_of(workspace)
+        env = detect_env(tree, image_ref=lambda _: refs["python:3.11"])
+        host = HostWorkspace(workspace, sandbox=box)
+        res = run(install(box, host, env, tree, update_lock=update_lock))
+        assert box.last_egress is not None
+        assert box.last_egress.denials == (), box.last_egress.denials
         return res.exit_code, res.stdout_tail + res.stderr_tail
 
     try:
         if lock_cmd is not None:
-            code, out = sh(lock_cmd, REGISTRY)
-            assert code == 0, out
             assert lockfile is not None
-            assert (workspace / lockfile).is_file()
+            tree = tree_of(workspace)
+            files = {
+                n: FileBlob(mode="100644", data=tree.read_bytes(n, max_bytes=10**6))
+                for n in tree.files
+            }
+            hosts = frozenset({"pypi.org", "files.pythonhosted.org"})
+            argv = ["sh", "-c", lock_cmd]
+            got = run(box.fetch(argv, files=files, hosts=hosts, take=[lockfile], timeout_s=600))
+            assert got.result.exit_code == 0, got.result
+            (workspace / lockfile).write_bytes(got.files[lockfile])
 
         d = detect_python(tree_of(workspace))
         assert d.tool.value == tool
@@ -168,32 +187,28 @@ def test_the_detected_commands_install_test_and_relock_a_real_project(
         assert d.test_runner.value == "pytest"
         assert d.test_cmd is not None
 
-        code, out = sh(d.install_cmd.value, REGISTRY)
+        code, out = installed(update_lock=False)
         assert code == 0, (d.install_cmd.value, out)
         assert (workspace / ".venv" / "pyvenv.cfg").is_file(), "the install made .venv"
 
-        code, out = sh(d.test_cmd.value, NONE)
+        code, out = sh(d.test_cmd.value)
         assert code == 0, (d.test_cmd.value, out)
         assert "1 passed" in out, out
 
         inv = junit_invocation(d, "junit.xml")
         assert inv is not None
-        code, out = sh(inv.cmd, NONE)
+        code, out = sh(inv.cmd)
         assert code == 0, (inv.cmd, out)
         assert "<testsuite" in (workspace / inv.output_path).read_text()
 
         # after the bump: a new dependency, then the unfrozen install
         write(workspace, project(', "attrs"'))
         again = detect_python(tree_of(workspace))
-        code, out = sh(again.install_unfrozen_cmd.value, REGISTRY)
+        code, out = installed(update_lock=True)
         assert code == 0, (again.install_unfrozen_cmd.value, out)
         code, out = sh(
             f"{again.test_cmd.value if again.test_cmd else ''} && .venv/bin/python -c 'import attrs'",
-            NONE,
         )
         assert code == 0, out
-
-        assert box.last_egress is not None
-        assert box.last_egress.denials == (), box.last_egress.denials
     finally:
         run(box.destroy())

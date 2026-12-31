@@ -11,6 +11,7 @@ import asyncio
 import secrets
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import docker
@@ -142,14 +143,14 @@ def test_an_install_that_never_ran_is_not_a_refused_one(
     client: docker.DockerClient, refs: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Both installs failing at once used to count as "the queued install was refused"."""
-    real = driver_module.DockerSandbox.exec
+    real = driver_module.DockerSandbox.fetch
 
     async def broken(self: Any, argv: list[str], **options: Any) -> Any:
         if argv in (["sleep", "30"], ["true"]):
             raise RuntimeError("no allowlisted host resolved: fault injected")
         return await real(self, argv, **options)
 
-    monkeypatch.setattr(driver_module.DockerSandbox, "exec", broken)
+    monkeypatch.setattr(driver_module.DockerSandbox, "fetch", broken)
     results = run(client, refs)
     assert failed(results) == {st.TEARDOWN}
     assert "no install was seen running" in results[st.TEARDOWN].detail
@@ -259,14 +260,14 @@ def test_a_network_setup_error_is_a_failure_not_a_crash(
 def test_an_install_that_runs_after_destroy_fails(
     client: docker.DockerClient, refs: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real = driver_module.DockerSandbox.exec
+    real = driver_module.DockerSandbox.fetch
 
     async def lets_it_run(self: Any, argv: list[str], **options: Any) -> Any:
         if argv == ["true"]:  # the queued install: not refused
-            return None
+            return SimpleNamespace(result=None)
         return await real(self, argv, **options)
 
-    monkeypatch.setattr(driver_module.DockerSandbox, "exec", lets_it_run)
+    monkeypatch.setattr(driver_module.DockerSandbox, "fetch", lets_it_run)
     results = run(client, refs)
     assert failed(results) == {st.TEARDOWN}
     assert "not refused" in results[st.TEARDOWN].detail

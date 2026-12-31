@@ -18,7 +18,7 @@ from fixture_repos import FIXTURES, Fixture, materialize
 from git_repos import commit, make_repo
 
 from mpilot.config import Config
-from mpilot.core.types import NetworkMode, RunId, RunStatus
+from mpilot.core.types import RunId, RunStatus
 from mpilot.knowledge.base import RegistryInfo
 from mpilot.models.domain import Baseline, Budgets, RunRequest, TestResult
 from mpilot.models.store import SqliteRunStore
@@ -187,10 +187,10 @@ def test_a_snapshot_of_a_real_run_holds_the_change_and_nothing_else(real: Real) 
                 " && git update-index --skip-worktree src/cart.js && echo link > .git/info/exclude"
                 " && git status --porcelain"
             )
-            done = await sandbox.exec(["sh", "-c", hide], network=NetworkMode.NONE, timeout_s=60)
+            done = await sandbox.exec(["sh", "-c", hide], timeout_s=60)
             assert (done.exit_code, done.stdout_tail) == (0, ""), done
             info = await bench.snapshot(phase_ref(RunStatus.BUMPED))
-            again = await sandbox.exec(["true"], network=NetworkMode.NONE, timeout_s=30)
+            again = await sandbox.exec(["true"], timeout_s=30)
             assert again.exit_code == 0  # thawed
         finally:
             await bench.close()

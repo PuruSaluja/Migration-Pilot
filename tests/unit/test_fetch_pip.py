@@ -22,7 +22,6 @@ from typing import Any
 import pytest
 from packaging.requirements import Requirement
 
-from mpilot.core.types import NetworkMode
 from mpilot.detect.env import DetectOverrides, detect_env
 from mpilot.models.artifacts import FileBlob
 from mpilot.sandbox.base import ExecResult
@@ -78,9 +77,8 @@ def test_the_install_runs_without_a_network() -> None:
     ok = ExecResult(exit_code=0, stdout_tail="", stderr_tail="", duration_s=1, truncated=False)
     box = FakeSandbox(result=ok)
     asyncio.run(install(box, MemoryWorkspace(dict(tree.files), sandbox=box), env, tree))
-    [((_, _, command), network)] = box.execs
+    [(_, _, command)] = box.execs
     assert command.endswith("; python -m venv .venv && .venv/bin/pip install -r requirements.txt")
-    assert network is NetworkMode.NONE
     assert len(box.fetches) == 1
 
 

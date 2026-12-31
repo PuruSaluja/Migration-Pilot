@@ -12,7 +12,7 @@ The signatures assume the proposals in `docs/decisions.md`, referenced below as 
 | **Orchestrator (host process)** | DB, artifacts, GitHub token, Claude OAuth token, host mirror repo | Executes repo code; runs git inside the workspace (A2) |
 | **Agent runtime subprocess** (Claude Code via the SDK) | OAuth token only; temp `cwd` and `HOME`; only `mcp__mpilot__*` tools (A5) | Built-in tools, user settings, plugins, the GitHub token |
 | **Work container** (gVisor, `network_mode=none`) | `/workspace` bind mount (uid = host uid), caches | Credentials; any network (A7) |
-| **Install container** (gVisor, short-lived, per-run internal network) | Same workspace mount and image; used only by `install_deps` | Credentials; any host except through the proxy on port 443 (A7) |
+| **Install container** (gVisor, short-lived, per-run internal network) | Same image, a folder of its own instead of the workspace; used only by `fetch` (§9.3) | Credentials; any host except through the proxy on port 443 (A7) |
 | **Egress proxy container** | Registry allowlist (Host + SNI, port 443 only) | Anything off the allowlist (denied and logged) |
 
 Data paths:
@@ -66,7 +66,6 @@ class Outcome(StrEnum): IMPROVED; SAME; REGRESSED; GREEN          # C1
 class StopReason(StrEnum): COMPLETED; SCHEMA_INVALID; MAX_TURNS; BUDGET_STOP; TOOL_CALL_CAP
     # §12 LLMCall.stop. Usage/rate limit raises UsageLimitError instead (row: limit_error, stop None);
     # cancellation is asyncio.CancelledError. Lives here so models/domain.py can use it
-class NetworkMode(StrEnum): NONE = "none"; REGISTRY = "registry"
 class ExitCode(IntEnum): SUCCESS=0; FAILED=1; INPUT_ERROR=2; BASELINE_RED=3; BUDGET_EXCEEDED=4; PAUSED=5
 def exit_code_for(status: RunStatus, *, input_error: bool = False) -> ExitCode: ...
                                                                   # C6 matrix: every terminal state + PAUSED_LIMIT (5);
@@ -375,15 +374,16 @@ class FreezeMechanism(StrEnum): PAUSE; KILL_ALL      # P2-03 records which works
 class Sandbox(Protocol):                             # work container (no network) + install containers
     id: str; runtime: ContainerRuntime; freeze_mechanism: FreezeMechanism; warnings: Sequence[str]
     is_frozen: bool                                  # Workspace refuses unless True; exec refuses while True
-    async def exec(self, argv: Sequence[str], *, network: NetworkMode, timeout_s: int,
-                   cwd: str = "/workspace", env: Mapping[str, str] | None = None) -> ExecResult: ...
-        # NONE: work container. REGISTRY: a fresh install container on the run's internal network,
-        # destroyed and verified gone before returning (A7). Disk polled (D6). Never raises for a
-        # failing command. (REGISTRY goes away with P2-22e.)
+    async def exec(self, argv: Sequence[str], *, timeout_s: int, cwd: str = "/workspace",
+                   env: Mapping[str, str] | None = None) -> ExecResult: ...
+        # in the work container, which has no network. Disk polled (D6). Never raises for a
+        # failing command
     async def fetch(self, argv: Sequence[str], *, files: Mapping[str, FileBlob], hosts: frozenset[str],
                     take: Sequence[str] = (), timeout_s: int) -> FetchResult: ...
-        # §9.3 Fetch: an install container whose /workspace is a new folder with `files`, not the
-        # workspace; reaches only `hosts` that the allowlist has too; brings back the files in `take`
+        # §9.3 Fetch, the only command with a network: a fresh install container on the run's
+        # internal network, destroyed and verified gone before returning (A7). Its /workspace is a
+        # new folder with `files`, not the workspace; reaches only `hosts` that the allowlist has
+        # too; brings back the files in `take`
     def frozen(self) -> AbstractAsyncContextManager[None]: ...
         # no install container exists; work container paused (or KILL_ALL); every Workspace call
         # happens inside this (§9.5)

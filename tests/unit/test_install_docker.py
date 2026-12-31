@@ -1,5 +1,5 @@
 """P2-09 (SPEC §9.3 Network, NFR-6, NFR-9, A7): the install container on a per-run internal
-network next to the work container with no network, through `Sandbox.exec(network=...)`.
+network next to the work container with no network, through `Sandbox.exec` and `Sandbox.fetch`.
 
 The offline tests use a fake resolver (public-looking answers that no denied tunnel ever uses).
 The tests that reach real registries are marked `network` (MPILOT_NETWORK_TESTS=1).
@@ -17,11 +17,11 @@ from typing import Any
 import docker
 import pytest
 from docker.errors import NotFound
-from docker_helpers import NONE, Runner, client, make_spec, run, run_id  # noqa: F401
+from docker_helpers import Runner, client, fetching, make_spec, run, run_id  # noqa: F401
 
 from mpilot.config import SandboxSettings
 from mpilot.core import spawn
-from mpilot.core.types import NetworkMode, RunId, new_run_id
+from mpilot.core.types import RunId, new_run_id
 from mpilot.sandbox import images as im
 from mpilot.sandbox.base import ExecResult
 from mpilot.sandbox.cache import cache_key
@@ -36,7 +36,6 @@ from mpilot.sandbox.network import (
 
 pytestmark = pytest.mark.docker
 
-REGISTRY = NetworkMode.REGISTRY
 FAKE_ADDRESS = "104.16.0.35"
 USED_IMAGES = {
     *("proxy:1", "node:18", "node:22"),
@@ -147,11 +146,10 @@ def box(
 
 
 def probe(
-    run: Runner, box: DockerSandbox, network: NetworkMode, *probes: dict[str, Any]
+    run: Runner, box: DockerSandbox, *probes: dict[str, Any], fetch: bool = False
 ) -> list[dict[str, Any]]:
-    res = run(
-        box.exec(["python", "-c", PROBE, json.dumps(list(probes))], network=network, timeout_s=120)
-    )
+    argv = ["python", "-c", PROBE, json.dumps(list(probes))]
+    res = run(fetching(box, argv, timeout_s=120) if fetch else box.exec(argv, timeout_s=120))
     assert res.exit_code == 0, res
     return list(json.loads(res.stdout_tail.strip().splitlines()[-1]))
 
@@ -181,7 +179,7 @@ def test_the_work_container_reaches_nothing(box: DockerSandbox, run: Runner) -> 
         for ip in ["172.17.0.1", *host_ipv4_addresses()]
         for p in (22, 53, 443)
     ]
-    results = probe(run, box, NONE, *targets)
+    results = probe(run, box, *targets)
     assert unreachable_everywhere(results), [r for r in results if "error" not in r]
     assert box.last_egress is None, "no proxy was involved"
 
@@ -196,11 +194,11 @@ def test_an_install_runs_in_a_fresh_container_on_the_run_network_and_leaves_noth
     [env] = probe(
         run,
         box,
-        REGISTRY,
         {
             "kind": "env",
             "names": ["HTTPS_PROXY", "npm_config_https_proxy", "PIP_CACHE_DIR", "NO_PROXY"],
         },
+        fetch=True,
     )
     record = box.last_egress
     assert record is not None
@@ -225,7 +223,7 @@ def test_the_install_container_is_hardened_like_the_work_container(
     seen: dict[str, Any] = {}
 
     async def scenario() -> None:
-        task = asyncio.ensure_future(box.exec(["sleep", "5"], network=REGISTRY, timeout_s=60))
+        task = asyncio.ensure_future(fetching(box, ["sleep", "5"], timeout_s=60))
         for _ in range(200):
             found = of_run(client, box._run_id, "install")
             if found:
@@ -265,7 +263,7 @@ def test_others_are_denied_dns_fails_and_nothing_but_the_proxy_answers(
         for ip in ["172.17.0.1", *host_ipv4_addresses()]
         for p in (22, 53, 443)
     ]
-    results = probe(run, box, REGISTRY, *targets)
+    results = probe(run, box, *targets, fetch=True)
     assert results[0]["status"].startswith("HTTP/1.1 403"), results[0]
     assert results[1]["status"].startswith("HTTP/1.1 403"), results[1]
     assert unreachable_everywhere(results[2:]), [r for r in results[2:] if "error" not in r]
@@ -275,27 +273,27 @@ def test_others_are_denied_dns_fails_and_nothing_but_the_proxy_answers(
     assert [e for e in record.events if e.event == "allow"] == []
 
 
-def test_the_install_container_writes_the_workspace_and_the_cache_the_work_container_only_reads(
+def test_the_install_container_writes_the_cache_the_work_container_only_reads(
     box: DockerSandbox, workspace: Path, run: Runner
 ) -> None:
     results = probe(
         run,
         box,
-        REGISTRY,
         {"kind": "write", "path": "/workspace/from-install.txt"},
         {"kind": "write", "path": "/cache/from-install.txt"},
+        fetch=True,
     )
     assert results == [{"write": "ok"}, {"write": "ok"}]
-    assert (workspace / "from-install.txt").read_text() == "x"
+    assert list(workspace.iterdir()) == [], "it has a folder of its own"
     assert box.cache_dir is not None
     assert (box.cache_dir / "from-install.txt").read_text() == "x"
-    work = probe(run, box, NONE, {"kind": "write", "path": "/cache/from-work.txt"})
+    work = probe(run, box, {"kind": "write", "path": "/cache/from-work.txt"})
     assert "error" in work[0], "the work container cannot write the cache"
 
 
 def test_frozen_refuses_while_an_install_runs(box: DockerSandbox, run: Runner) -> None:
     async def scenario() -> None:
-        task = asyncio.ensure_future(box.exec(["sleep", "3"], network=REGISTRY, timeout_s=60))
+        task = asyncio.ensure_future(fetching(box, ["sleep", "3"], timeout_s=60))
         await asyncio.sleep(1.5)
         with pytest.raises(RuntimeError, match="command is running"):
             async with box.frozen():
@@ -308,7 +306,7 @@ def test_frozen_refuses_while_an_install_runs(box: DockerSandbox, run: Runner) -
 def test_an_install_that_times_out_is_killed_and_cleaned_up(
     client: docker.DockerClient, box: DockerSandbox, run_id: RunId, run: Runner
 ) -> None:
-    res = run(box.exec(["sleep", "100"], network=REGISTRY, timeout_s=2))
+    res = run(fetching(box, ["sleep", "100"], timeout_s=2))
     assert res.timed_out
     assert of_run(client, run_id, "install") == []
     assert of_run(client, run_id, "proxy") == []
@@ -318,7 +316,7 @@ def test_a_cancelled_install_still_removes_its_containers(
     client: docker.DockerClient, box: DockerSandbox, run_id: RunId, run: Runner
 ) -> None:
     async def scenario() -> None:
-        task = asyncio.ensure_future(box.exec(["sleep", "30"], network=REGISTRY, timeout_s=60))
+        task = asyncio.ensure_future(fetching(box, ["sleep", "30"], timeout_s=60))
         for _ in range(200):
             if of_run(client, run_id, "install"):
                 break
@@ -340,7 +338,7 @@ def test_a_stranger_on_the_run_network_stops_the_next_install(
     refs: dict[str, str],
     run: Runner,
 ) -> None:
-    probe(run, box, REGISTRY, {"kind": "env", "names": []})  # creates the network
+    probe(run, box, {"kind": "env", "names": []}, fetch=True)  # creates the network
     [net] = networks_of(client, run_id)
     stranger = client.containers.run(
         refs["python:3.12"],
@@ -351,7 +349,7 @@ def test_a_stranger_on_the_run_network_stops_the_next_install(
     )
     try:
         with pytest.raises(NetworkSetupError, match="already has members"):
-            run(box.exec(["true"], network=REGISTRY, timeout_s=30))
+            run(fetching(box, ["true"], timeout_s=30))
         assert of_run(client, run_id, "install") == []
         assert of_run(client, run_id, "proxy") == []
     finally:
@@ -381,9 +379,7 @@ def test_two_runs_get_separate_networks_and_cannot_reach_each_others_proxy(
 
         async def scenario() -> list[dict[str, Any]]:
             # run A holds its proxy open with a long install; run B tries to use it
-            hold = asyncio.ensure_future(
-                boxes[0].exec(["sleep", "8"], network=REGISTRY, timeout_s=60)
-            )
+            hold = asyncio.ensure_future(fetching(boxes[0], ["sleep", "8"], timeout_s=60))
             proxy_ip = ""
             for _ in range(400):
                 found = of_run(client, rids[0], "proxy")
@@ -396,14 +392,14 @@ def test_two_runs_get_separate_networks_and_cannot_reach_each_others_proxy(
                         break
                 await asyncio.sleep(0.05)
             assert proxy_ip
-            res = await boxes[1].exec(
+            res = await fetching(
+                boxes[1],
                 [
                     "python",
                     "-c",
                     PROBE,
                     json.dumps([{"kind": "tcp", "ip": proxy_ip, "port": 3128}]),
                 ],
-                network=REGISTRY,
                 timeout_s=60,
             )
             await hold
@@ -437,7 +433,7 @@ def test_destroy_removes_the_run_network(
         )
     )
     assert isinstance(sandbox, DockerSandbox)
-    probe(run, sandbox, REGISTRY, {"kind": "env", "names": []})
+    probe(run, sandbox, {"kind": "env", "names": []}, fetch=True)
     [net] = networks_of(client, run_id)
     run(sandbox.destroy())
     with pytest.raises(NotFound):
@@ -463,8 +459,8 @@ def test_destroy_leaves_another_sandbox_of_the_run_alone(
     old, new = boxes
 
     async def scenario() -> int:
-        await old.exec(["true"], network=REGISTRY, timeout_s=60)  # it has a network
-        installing = asyncio.create_task(new.exec(["sleep", "15"], network=REGISTRY, timeout_s=60))
+        await fetching(old, ["true"], timeout_s=60)  # it has a network
+        installing = asyncio.create_task(fetching(new, ["sleep", "15"], timeout_s=60))
         for _ in range(300):
             if of_run(client, run_id, "install"):
                 break
@@ -491,7 +487,7 @@ def test_destroy_removes_containers_of_its_network_that_do_not_run(
     """What a failed cleanup can leave: an install never started, a proxy that has stopped."""
     spec = make_spec(run_id, refs["python:3.12"], workspace, cache_key=KEY)
     sandbox = run(driver_for(client, refs, tmp_path).create(spec))
-    run(sandbox.exec(["true"], network=REGISTRY, timeout_s=60))
+    run(fetching(sandbox, ["true"], timeout_s=60))
     [net] = networks_of(client, run_id)
     for role, started in (("install", False), ("proxy", True)):
         left = client.containers.create(
@@ -527,7 +523,7 @@ def test_the_network_is_removed_after_a_failed_install_too(
     )
     assert isinstance(sandbox, DockerSandbox)
     with pytest.raises(NetworkSetupError, match="no allowlisted host resolved"):
-        run(sandbox.exec(["true"], network=REGISTRY, timeout_s=30))
+        run(fetching(sandbox, ["true"], timeout_s=30))
     assert of_run(client, run_id, "install") == []
     assert of_run(client, run_id, "proxy") == []
     run(sandbox.destroy())
@@ -545,7 +541,7 @@ def test_reap_removes_a_crashed_runs_network_and_containers(
     driver = driver_for(client, refs, tmp_path)
     sandbox = run(driver.create(make_spec(run_id, refs["python:3.12"], workspace, cache_key=KEY)))
     assert isinstance(sandbox, DockerSandbox)
-    probe(run, sandbox, REGISTRY, {"kind": "env", "names": []})
+    probe(run, sandbox, {"kind": "env", "names": []}, fetch=True)
     assert networks_of(client, run_id)
     # the orchestrator dies here: no destroy()
     assert run(driver.reap(run_id)) >= 2  # the work container and the network
@@ -575,9 +571,9 @@ def test_the_npm_registry_is_reachable_from_an_install_container_and_nothing_els
         ok, denied = probe(
             run,
             sandbox,
-            REGISTRY,
             {"kind": "https", "url": "https://registry.npmjs.org/-/ping"},
             {"kind": "https", "url": "https://example.com/"},
+            fetch=True,
         )
         assert ok["status"] == 200, ok
         assert "error" in denied, denied
@@ -586,9 +582,7 @@ def test_the_npm_registry_is_reachable_from_an_install_container_and_nothing_els
         assert [e.target for e in record.events if e.event == "allow"] == ["registry.npmjs.org:443"]
         assert [d.target for d in record.denials] == ["example.com:443"]
         # the same request from the work container fails
-        [work] = probe(
-            run, sandbox, NONE, {"kind": "https", "url": "https://registry.npmjs.org/-/ping"}
-        )
+        [work] = probe(run, sandbox, {"kind": "https", "url": "https://registry.npmjs.org/-/ping"})
         assert "error" in work
     finally:
         run(sandbox.destroy())
@@ -617,7 +611,7 @@ def test_real_package_managers_install_through_the_proxy_into_the_cache(
         )
         assert isinstance(sandbox, DockerSandbox)
         try:
-            res = run(sandbox.exec(argv, network=REGISTRY, timeout_s=300))
+            res = run(fetching(sandbox, argv, timeout_s=300))
             assert res.exit_code == 0, (where, res.stdout_tail, res.stderr_tail)
             assert sandbox.cache_dir is not None
             assert any((sandbox.cache_dir / where).rglob("*")), f"{where} cached nothing"
@@ -693,9 +687,7 @@ def test_under_runc_an_install_container_has_no_dns_no_route_out_and_no_host(
                 for p in (22, 53, 443)
             ]
             task = asyncio.ensure_future(
-                sandbox.exec(
-                    ["python", "-c", PROBE, json.dumps(targets)], network=REGISTRY, timeout_s=180
-                )
+                fetching(sandbox, ["python", "-c", PROBE, json.dumps(targets)], timeout_s=180)
             )
             for _ in range(400):
                 found = of_run(client, run_id, "install")
@@ -737,11 +729,11 @@ def test_last_egress_never_shows_an_earlier_install(
     )
     assert isinstance(sandbox, DockerSandbox)
     try:
-        probe(run, sandbox, REGISTRY, {"kind": "env", "names": []})
+        probe(run, sandbox, {"kind": "env", "names": []}, fetch=True)
         assert sandbox.last_egress is not None
         state["dns"] = False
         with pytest.raises(NetworkSetupError):
-            run(sandbox.exec(["true"], network=REGISTRY, timeout_s=30))
+            run(fetching(sandbox, ["true"], timeout_s=30))
         assert sandbox.last_egress is None
     finally:
         run(sandbox.destroy())
@@ -753,8 +745,8 @@ def test_two_installs_at_once_on_one_sandbox_take_turns(
     async def scenario() -> list[Any]:
         return list(
             await asyncio.gather(
-                box.exec(["sh", "-c", "sleep 1; echo a"], network=REGISTRY, timeout_s=60),
-                box.exec(["sh", "-c", "sleep 1; echo b"], network=REGISTRY, timeout_s=60),
+                fetching(box, ["sh", "-c", "sleep 1; echo a"], timeout_s=60),
+                fetching(box, ["sh", "-c", "sleep 1; echo b"], timeout_s=60),
             )
         )
 
@@ -771,7 +763,7 @@ def test_the_install_container_is_held_to_the_sandbox_disk_limit(
     box.disk_limit_bytes = 8 * 1024 * 1024  # lowered after create: the install must see it
     box.disk_poll_s = 0.2
     script = "dd if=/dev/urandom of=/workspace/big bs=1M count=64 2>/dev/null; sleep 5"
-    res = run(box.exec(["sh", "-c", script], network=REGISTRY, timeout_s=60))
+    res = run(fetching(box, ["sh", "-c", script], timeout_s=60))
     assert res.killed_disk_limit, res
 
 
@@ -807,7 +799,7 @@ def test_a_cancel_while_the_proxy_is_starting_still_removes_it(
         )
         assert isinstance(sandbox, DockerSandbox)
         try:
-            task = asyncio.ensure_future(sandbox.exec(["true"], network=REGISTRY, timeout_s=30))
+            task = asyncio.ensure_future(fetching(sandbox, ["true"], timeout_s=30))
             await manager.entered.wait()
             task.cancel()
             await asyncio.sleep(0.1)
@@ -833,7 +825,7 @@ def test_an_install_queued_behind_another_does_not_run_after_destroy(
     run: Runner,
 ) -> None:
     """Review pass 2, N1: B waits for the install lock while A runs; the sandbox is destroyed;
-    B must then be refused, not start a container on the destroyed sandbox's workspace."""
+    B must then be refused, not start a container of the destroyed sandbox."""
     from mpilot.sandbox.base import CacheMode
 
     async def scenario() -> tuple[BaseException | None, BaseException | None, Path | None]:
@@ -845,15 +837,13 @@ def test_an_install_queued_behind_another_does_not_run_after_destroy(
         )
         assert isinstance(sandbox, DockerSandbox)
         fresh = sandbox.cache_dir
-        a = asyncio.ensure_future(sandbox.exec(["sleep", "30"], network=REGISTRY, timeout_s=60))
+        a = asyncio.ensure_future(fetching(sandbox, ["sleep", "30"], timeout_s=60))
         for _ in range(400):
             if of_run(client, run_id, "install"):
                 break
             await asyncio.sleep(0.02)
-        b = asyncio.ensure_future(
-            sandbox.exec(["touch", "/workspace/from-b"], network=REGISTRY, timeout_s=60)
-        )
-        await asyncio.sleep(0.3)  # B is past exec's entry checks, waiting for the lock
+        b = asyncio.ensure_future(fetching(sandbox, ["true"], timeout_s=60))
+        await asyncio.sleep(0.3)  # B is past the entry checks, waiting for the lock
         await sandbox.destroy()
         results = await asyncio.gather(a, b, return_exceptions=True)
         await sandbox._drain_pending()
@@ -865,7 +855,6 @@ def test_an_install_queued_behind_another_does_not_run_after_destroy(
     assert isinstance(err_b, RuntimeError), err_b
     # `destroy` marks the sandbox broken, then destroyed: B is refused at either moment
     assert "destroyed" in str(err_b) or "broken" in str(err_b), err_b
-    assert not (workspace / "from-b").exists(), "B never ran"
     assert of_run(client, run_id) == []
     assert networks_of(client, run_id) == []
     assert fresh is not None

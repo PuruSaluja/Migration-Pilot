@@ -13,7 +13,7 @@ from typing import Any
 
 import docker
 import pytest
-from docker_helpers import NONE, Runner, client, make_spec, run, run_id  # noqa: F401
+from docker_helpers import Runner, client, make_spec, run, run_id  # noqa: F401
 from fixture_repos import FIXTURES, materialize
 
 from mpilot.config import SandboxSettings
@@ -74,7 +74,7 @@ def test_the_fixture_behaves_as_labelled(
     assert isinstance(box, DockerSandbox)
 
     def sh(cmd: str, exec_env: Any = None) -> Any:
-        return run(box.exec(["sh", "-c", cmd], network=NONE, timeout_s=300, env=exec_env))
+        return run(box.exec(["sh", "-c", cmd], timeout_s=300, env=exec_env))
 
     try:
         host = HostWorkspace(repo, sandbox=box)

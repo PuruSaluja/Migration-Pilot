@@ -19,7 +19,6 @@ import docker
 import pytest
 from docker.errors import APIError, NotFound
 from docker_helpers import (  # noqa: F401  (fixtures are used by name)
-    NONE,
     FaultyClient,
     FaultyContainers,
     Runner,
@@ -37,7 +36,7 @@ from docker_helpers import (  # noqa: F401  (fixtures are used by name)
 )
 
 from mpilot.core.errors import MpilotError
-from mpilot.core.types import NetworkMode, RunId, new_run_id
+from mpilot.core.types import RunId, new_run_id
 from mpilot.sandbox import base as sb
 from mpilot.sandbox.base import ContainerRuntime
 from mpilot.sandbox.driver import (
@@ -145,11 +144,11 @@ def test_create_applies_the_hardening_and_limits(
 def test_the_container_runs_as_the_host_user_without_privileges(
     sandbox: sb.Sandbox, workspace: Path, run: Runner
 ) -> None:
-    uid = run(sandbox.exec(["id", "-u"], network=NONE, timeout_s=30))
-    gid = run(sandbox.exec(["id", "-g"], network=NONE, timeout_s=30))
+    uid = run(sandbox.exec(["id", "-u"], timeout_s=30))
+    gid = run(sandbox.exec(["id", "-g"], timeout_s=30))
     assert uid.stdout_tail.strip() == str(os.getuid())
     assert gid.stdout_tail.strip() == str(os.getgid())
-    status = run(sandbox.exec(["cat", "/proc/self/status"], network=NONE, timeout_s=30))
+    status = run(sandbox.exec(["cat", "/proc/self/status"], timeout_s=30))
     cap_eff = next(ln for ln in status.stdout_tail.splitlines() if ln.startswith("CapEff"))
     assert cap_eff.split()[1].strip("0") == ""  # P2-03 asserts this for every container too
 
@@ -158,19 +157,17 @@ def test_the_container_runs_as_the_host_user_without_privileges(
 def test_only_the_workspace_and_tmp_are_writable(
     sandbox: sb.Sandbox, workspace: Path, run: Runner
 ) -> None:
-    ok = run(sandbox.exec(["sh", "-c", "echo hi > /workspace/f.txt"], network=NONE, timeout_s=30))
+    ok = run(sandbox.exec(["sh", "-c", "echo hi > /workspace/f.txt"], timeout_s=30))
     assert ok.exit_code == 0
     assert (workspace / "f.txt").read_text() == "hi\n"
     assert (workspace / "f.txt").stat().st_uid == os.getuid()  # files belong to the host user
     (workspace / "from-host.txt").write_text("host\n")
-    seen = run(sandbox.exec(["cat", "/workspace/from-host.txt"], network=NONE, timeout_s=30))
+    seen = run(sandbox.exec(["cat", "/workspace/from-host.txt"], timeout_s=30))
     assert seen.stdout_tail == "host\n"
-    tmp = run(
-        sandbox.exec(["sh", "-c", "echo x > /tmp/t && cat /tmp/t"], network=NONE, timeout_s=30)
-    )
+    tmp = run(sandbox.exec(["sh", "-c", "echo x > /tmp/t && cat /tmp/t"], timeout_s=30))
     assert (tmp.exit_code, tmp.stdout_tail) == (0, "x\n")
     for target in ("/etc/mpilot-test", "/usr/mpilot-test", "/mpilot-test"):
-        denied = run(sandbox.exec(["touch", target], network=NONE, timeout_s=30))
+        denied = run(sandbox.exec(["touch", target], timeout_s=30))
         assert denied.exit_code != 0, target
 
 
@@ -180,7 +177,7 @@ def test_create_records_nothing_but_the_allowlisted_env(
 ) -> None:
     box = run(driver.create(make_spec(run_id, image, workspace, env={"CI": "1", "TZ": "UTC"})))
     try:
-        out = run(box.exec(["env"], network=NONE, timeout_s=30)).stdout_tail
+        out = run(box.exec(["env"], timeout_s=30)).stdout_tail
         env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
         assert (env["CI"], env["TZ"], env["HOME"]) == ("1", "UTC", CONTAINER_HOME)
         assert not [k for k in env if k.startswith(("GITHUB", "ANTHROPIC", "CLAUDE", "MPILOT"))]
@@ -238,7 +235,7 @@ def test_an_unregistered_runsc_falls_back_to_runc_and_records_a_warning(
         assert box.runtime is ContainerRuntime.RUNC
         assert any("runsc" in w for w in box.warnings)
         assert inspect(client, box)["HostConfig"]["Runtime"] == "runc"
-        assert run(box.exec(["echo", "ok"], network=NONE, timeout_s=30)).stdout_tail == "ok\n"
+        assert run(box.exec(["echo", "ok"], timeout_s=30)).stdout_tail == "ok\n"
     finally:
         run(box.destroy())
 
@@ -301,9 +298,7 @@ def test_a_failure_unrelated_to_the_runtime_is_not_retried_on_runc(
 
 @pytest.mark.docker
 def test_exec_returns_output_exit_code_and_duration(sandbox: sb.Sandbox, run: Runner) -> None:
-    res = run(
-        sandbox.exec(["sh", "-c", "echo out; echo err >&2; exit 3"], network=NONE, timeout_s=30)
-    )
+    res = run(sandbox.exec(["sh", "-c", "echo out; echo err >&2; exit 3"], timeout_s=30))
     assert (res.exit_code, res.stdout_tail, res.stderr_tail) == (3, "out\n", "err\n")
     assert res.truncated is False
     assert res.timed_out is False
@@ -316,13 +311,13 @@ def test_exec_runs_argv_without_a_shell_in_the_given_cwd(
     sandbox: sb.Sandbox, workspace: Path, run: Runner
 ) -> None:
     (workspace / "sub dir").mkdir()
-    res = run(sandbox.exec(["pwd"], network=NONE, timeout_s=30, cwd="/workspace/sub dir"))
+    res = run(sandbox.exec(["pwd"], timeout_s=30, cwd="/workspace/sub dir"))
     assert res.stdout_tail == "/workspace/sub dir\n"
-    res = run(sandbox.exec(["echo", "$HOME", "a;b", "$(id)"], network=NONE, timeout_s=30))
+    res = run(sandbox.exec(["echo", "$HOME", "a;b", "$(id)"], timeout_s=30))
     assert res.stdout_tail == "$HOME a;b $(id)\n"
-    missing = run(sandbox.exec(["/no/such/binary"], network=NONE, timeout_s=30))
+    missing = run(sandbox.exec(["/no/such/binary"], timeout_s=30))
     assert missing.exit_code != 0  # a failing command is a result, never an exception
-    bad_cwd = run(sandbox.exec(["true"], network=NONE, timeout_s=30, cwd="/no/such/dir"))
+    bad_cwd = run(sandbox.exec(["true"], timeout_s=30, cwd="/no/such/dir"))
     assert bad_cwd.exit_code != 0
 
 
@@ -335,13 +330,13 @@ def test_exec_keeps_only_the_tail_of_long_output(
         assert isinstance(box, DockerSandbox)
         box.tail_bytes = 1000
         cmd = "i=0; while [ $i -lt 400 ]; do echo line-$i; i=$((i+1)); done; echo done >&2"
-        res = run(box.exec(["sh", "-c", cmd], network=NONE, timeout_s=60))
+        res = run(box.exec(["sh", "-c", cmd], timeout_s=60))
         assert res.truncated is True
         assert res.stdout_tail.endswith("line-399\n")
         assert "line-0\n" not in res.stdout_tail
         assert len(res.stdout_tail.encode()) <= 1000
         assert res.stderr_tail == "done\n"
-        short = run(box.exec(["echo", "x"], network=NONE, timeout_s=30))
+        short = run(box.exec(["echo", "x"], timeout_s=30))
         assert short.truncated is False
     finally:
         run(box.destroy())
@@ -349,14 +344,14 @@ def test_exec_keeps_only_the_tail_of_long_output(
 
 @pytest.mark.docker
 def test_exec_decodes_non_utf8_output_without_failing(sandbox: sb.Sandbox, run: Runner) -> None:
-    res = run(sandbox.exec(["sh", "-c", "printf 'caf\\351\\n'"], network=NONE, timeout_s=30))
+    res = run(sandbox.exec(["sh", "-c", "printf 'caf\\351\\n'"], timeout_s=30))
     assert res.exit_code == 0
     assert res.stdout_tail.startswith("caf")
 
 
 @pytest.mark.docker
 def test_exec_gives_commands_no_stdin(sandbox: sb.Sandbox, run: Runner) -> None:
-    res = run(sandbox.exec(["sh", "-c", "cat; echo eof"], network=NONE, timeout_s=20))
+    res = run(sandbox.exec(["sh", "-c", "cat; echo eof"], timeout_s=20))
     assert (res.exit_code, res.stdout_tail, res.timed_out) == (0, "eof\n", False)
 
 
@@ -364,11 +359,11 @@ def test_exec_gives_commands_no_stdin(sandbox: sb.Sandbox, run: Runner) -> None:
 def test_exec_passes_allowlisted_env_and_refuses_everything_else(
     sandbox: sb.Sandbox, run: Runner
 ) -> None:
-    res = run(sandbox.exec(["sh", "-c", "echo $CI"], network=NONE, timeout_s=30, env={"CI": "1"}))
+    res = run(sandbox.exec(["sh", "-c", "echo $CI"], timeout_s=30, env={"CI": "1"}))
     assert res.stdout_tail == "1\n"
     for env in ({"GITHUB_TOKEN": "x"}, {"MY_SECRET": "x"}, {"PATH": "/x"}, {"BAD KEY": "x"}):
         with pytest.raises(ValueError, match=r"allowlist|NFR-6|valid"):
-            run(sandbox.exec(["true"], network=NONE, timeout_s=30, env=env))
+            run(sandbox.exec(["true"], timeout_s=30, env=env))
 
 
 @pytest.mark.docker
@@ -379,16 +374,17 @@ def test_exec_refuses_bad_arguments(sandbox: sb.Sandbox, run: Runner) -> None:
         {"argv": ["true"], "timeout_s": 0},
         {"argv": ["true"], "cwd": "relative"},
     ):
-        args: dict[str, Any] = {"network": NONE, "timeout_s": 30, **kwargs}
+        args: dict[str, Any] = {"timeout_s": 30, **kwargs}
         with pytest.raises(ValueError, match=r"argv|timeout_s|cwd"):
             run(sandbox.exec(**args))
 
 
 @pytest.mark.docker
-def test_registry_mode_is_refused_without_an_egress_proxy(sandbox: sb.Sandbox, run: Runner) -> None:
-    """A driver built without `egress=` cannot run installs: refused, nothing started (P2-09)."""
-    with pytest.raises(RuntimeError, match="need an egress proxy"):
-        run(sandbox.exec(["true"], network=NetworkMode.REGISTRY, timeout_s=30))
+def test_a_fetch_is_refused_without_an_egress_proxy(sandbox: sb.Sandbox, run: Runner) -> None:
+    """A driver built without `egress=` cannot fetch: refused, nothing started (P2-09)."""
+    hosts = frozenset({"registry.npmjs.org"})
+    with pytest.raises(RuntimeError, match="needs an egress proxy"):
+        run(sandbox.fetch(["true"], files={}, hosts=hosts, timeout_s=30))
 
 
 # ---------------------------------------------------------------- timeouts
@@ -400,9 +396,7 @@ def test_the_stray_process_check_sees_what_a_command_leaves_behind(
 ) -> None:
     """Positive control for every `alive(...) == []` below."""
     assert alive(sandbox, run) == []
-    res = run(
-        sandbox.exec(["sh", "-c", "sleep 300 & sleep 301 & echo left"], network=NONE, timeout_s=30)
-    )
+    res = run(sandbox.exec(["sh", "-c", "sleep 300 & sleep 301 & echo left"], timeout_s=30))
     assert res.stdout_tail == "left\n"
     assert len(alive(sandbox, run)) >= 2
 
@@ -413,7 +407,7 @@ def test_a_timeout_kills_the_command_and_everything_it_started(
 ) -> None:
     started = started_at(client, sandbox)
     began = time.monotonic()
-    res = run(sandbox.exec(["sh", "-c", "sleep 300 & sleep 301 & wait"], network=NONE, timeout_s=2))
+    res = run(sandbox.exec(["sh", "-c", "sleep 300 & sleep 301 & wait"], timeout_s=2))
     assert res.timed_out is True
     assert res.exit_code == -1
     assert res.killed_disk_limit is False
@@ -421,7 +415,7 @@ def test_a_timeout_kills_the_command_and_everything_it_started(
     assert alive(sandbox, run) == []
     assert started_at(client, sandbox) == started  # killed by tag, not by a restart
     # The container is still usable afterwards.
-    assert run(sandbox.exec(["echo", "ok"], network=NONE, timeout_s=30)).stdout_tail == "ok\n"
+    assert run(sandbox.exec(["echo", "ok"], timeout_s=30)).stdout_tail == "ok\n"
 
 
 @pytest.mark.docker
@@ -433,7 +427,6 @@ def test_a_timeout_also_kills_processes_that_left_their_session(
     res = run(
         sandbox.exec(
             ["sh", "-c", "setsid sleep 302 & setsid sleep 303 & sleep 304"],
-            network=NONE,
             timeout_s=2,
         )
     )
@@ -444,11 +437,7 @@ def test_a_timeout_also_kills_processes_that_left_their_session(
 
 @pytest.mark.docker
 def test_a_timeout_keeps_the_output_written_so_far(sandbox: sb.Sandbox, run: Runner) -> None:
-    res = run(
-        sandbox.exec(
-            ["sh", "-c", "echo started; echo oops >&2; sleep 300"], network=NONE, timeout_s=3
-        )
-    )
+    res = run(sandbox.exec(["sh", "-c", "echo started; echo oops >&2; sleep 300"], timeout_s=3))
     assert res.timed_out is True
     assert res.stdout_tail == "started\n"
     assert res.stderr_tail == "oops\n"
@@ -461,7 +450,7 @@ def test_cancelling_an_exec_kills_the_command(
     started = started_at(client, sandbox)
 
     async def scenario() -> None:
-        task = asyncio.create_task(sandbox.exec(["sleep", "305"], network=NONE, timeout_s=600))
+        task = asyncio.create_task(sandbox.exec(["sleep", "305"], timeout_s=600))
         await asyncio.sleep(2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -476,7 +465,7 @@ def test_cancelling_an_exec_kills_the_command(
 def test_timeouts_are_not_confused_with_a_command_that_fits(
     sandbox: sb.Sandbox, run: Runner
 ) -> None:
-    res = run(sandbox.exec(["sh", "-c", "sleep 1; echo done"], network=NONE, timeout_s=20))
+    res = run(sandbox.exec(["sh", "-c", "sleep 1; echo done"], timeout_s=20))
     assert (res.timed_out, res.exit_code, res.stdout_tail) == (False, 0, "done\n")
 
 
@@ -506,7 +495,7 @@ def test_the_memory_and_pids_limits_hold(
     box = run(driver.create(make_spec(run_id, image, workspace, prefer=runtime)))
     try:
         script = MEMORY_HOG if hog == "memory" else FORK_BOMB
-        res = run(box.exec(["sh", "-c", script], network=NONE, timeout_s=120))
+        res = run(box.exec(["sh", "-c", script], timeout_s=120))
         assert res.exit_code != 0
         assert "spawned=300" not in res.stdout_tail
         assert res.timed_out is False
@@ -516,7 +505,7 @@ def test_the_memory_and_pids_limits_hold(
             assert res.exit_code == 137
             assert "killed" in res.stderr_tail
             assert "restarted" in res.stderr_tail
-        after = run(box.exec(["echo", "alive"], network=NONE, timeout_s=60))
+        after = run(box.exec(["echo", "alive"], timeout_s=60))
         assert (after.exit_code, after.stdout_tail) == (0, "alive\n")
         assert alive(box, run) == []  # the restart left no stray processes
     finally:
@@ -531,7 +520,7 @@ def test_a_timeout_restarts_the_container_when_the_kill_command_cannot_finish(
     assert isinstance(sandbox, DockerSandbox)
     monkeypatch.setattr(sandbox, "_run_killer", lambda tag: False)
     started = started_at(client, sandbox)
-    res = run(sandbox.exec(["sh", "-c", "sleep 308 & sleep 309 & wait"], network=NONE, timeout_s=2))
+    res = run(sandbox.exec(["sh", "-c", "sleep 308 & sleep 309 & wait"], timeout_s=2))
     assert res.timed_out is True
     assert started_at(client, sandbox) != started
     assert alive(sandbox, run) == []
@@ -548,7 +537,7 @@ def test_a_timeout_still_kills_when_the_pids_limit_is_exhausted(
     )
     try:
         script = "while :; do (sleep 306 &) 2>/dev/null; done"
-        res = run(box.exec(["sh", "-c", script], network=NONE, timeout_s=3))
+        res = run(box.exec(["sh", "-c", script], timeout_s=3))
         assert res.timed_out is True
         assert alive(box, run) == []
     finally:
@@ -575,7 +564,7 @@ def test_destroy_removes_the_container_and_is_idempotent(
     with pytest.raises(NotFound):
         client.containers.get(cid)
     with pytest.raises(RuntimeError, match="destroyed"):
-        run(box.exec(["true"], network=NONE, timeout_s=10))
+        run(box.exec(["true"], timeout_s=10))
 
 
 @pytest.mark.docker
@@ -591,7 +580,7 @@ def test_destroy_copes_with_a_container_removed_behind_its_back(
     assert isinstance(box, DockerSandbox)
     client.containers.get(box.container_id).remove(force=True)
     with pytest.raises(RuntimeError, match=r"gone|broken|exist"):
-        run(box.exec(["true"], network=NONE, timeout_s=10))
+        run(box.exec(["true"], timeout_s=10))
     run(box.destroy())
 
 
@@ -621,7 +610,7 @@ def test_reap_removes_every_container_and_network_of_one_run(
         survivors = client.containers.list(all=True, filters={"label": f"{LABEL_RUN}={other}"})
         assert len(survivors) == 1
         assert run(driver.reap(run_id)) == 0  # idempotent
-        assert run(boxes[2].exec(["echo", "ok"], network=NONE, timeout_s=30)).stdout_tail == "ok\n"
+        assert run(boxes[2].exec(["echo", "ok"], timeout_s=30)).stdout_tail == "ok\n"
         del net
     finally:
         run(driver.reap(other))
@@ -639,7 +628,7 @@ def test_reap_removes_a_running_container_that_a_command_is_using(
     box = run(driver.create(make_spec(run_id, image, workspace)))
 
     async def scenario() -> int:
-        task = asyncio.create_task(box.exec(["sleep", "307"], network=NONE, timeout_s=600))
+        task = asyncio.create_task(box.exec(["sleep", "307"], timeout_s=600))
         await asyncio.sleep(2)
         removed = await driver.reap(run_id)
         with pytest.raises((RuntimeError, MpilotError)):
@@ -693,7 +682,7 @@ def test_a_cancelled_reap_removes_nothing_more(
         api.gate.set()
         await asyncio.to_thread(api.answered.wait, 30)
         await asyncio.sleep(1)
-        alive = await successor.exec(["true"], network=NONE, timeout_s=30)
+        alive = await successor.exec(["true"], timeout_s=30)
         return alive.exit_code == 0
 
     assert run(scenario())

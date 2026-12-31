@@ -18,7 +18,6 @@ import docker
 import pytest
 from docker.errors import APIError
 from docker_helpers import (  # noqa: F401  (fixtures are used by name)
-    NONE,
     FaultyClient,
     FaultyContainers,
     Runner,
@@ -59,7 +58,7 @@ ln -s /no/such/target dangling
 
 
 def _sh(box: sb.Sandbox, run: Runner, script: str) -> sb.ExecResult:
-    return run(box.exec(["sh", "-c", script], network=NONE, timeout_s=60))
+    return run(box.exec(["sh", "-c", script], timeout_s=60))
 
 
 def _contents(directory: Path) -> bytes:
@@ -99,7 +98,7 @@ def test_export_destroy_restore_gives_an_identical_tree_including_git(
     # The sandbox is running again after the export.
     state = inspect(client, box1)["State"]
     assert (state["Running"], state["Paused"]) == (True, False)
-    assert run(box1.exec(["echo", "ok"], network=NONE, timeout_s=30)).stdout_tail == "ok\n"
+    assert run(box1.exec(["echo", "ok"], timeout_s=30)).stdout_tail == "ok\n"
 
     digest = manifest.digest()
     run(box1.destroy())
@@ -184,7 +183,7 @@ def test_a_cancelled_export_keeps_the_sandbox_frozen_until_the_copy_has_finished
     assert (tmp_path / "export" / "a.txt").read_text() == "data\n"  # the copy ran to the end
     state = inspect(client, sandbox)["State"]
     assert (state["Running"], state["Paused"]) == (True, False)
-    assert run(sandbox.exec(["echo", "ok"], network=NONE, timeout_s=30)).stdout_tail == "ok\n"
+    assert run(sandbox.exec(["echo", "ok"], timeout_s=30)).stdout_tail == "ok\n"
 
 
 @pytest.mark.docker

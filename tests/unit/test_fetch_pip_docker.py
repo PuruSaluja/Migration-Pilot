@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
-from docker_helpers import NONE, Runner, client, run, run_id  # noqa: F401
+from docker_helpers import Runner, client, run, run_id  # noqa: F401
 from test_fetch_docker import blobs, box, in_cache, workspace  # noqa: F401
 from test_install_docker import refs  # noqa: F401
 
@@ -200,9 +200,9 @@ def test_source_packages_are_built_only_without_the_network(
     changed.write_bytes(whole)
 
     code = "import new, old, dep, extra, local, project; print(new.built, old.built, project.built)"
-    said = run(box.exec([".venv/bin/python", "-c", code], network=NONE, timeout_s=30))
+    said = run(box.exec([".venv/bin/python", "-c", code], timeout_s=30))
     assert said.stdout_tail.split() == ["True"] * 3, said
-    ran = run(box.exec(["cat", "/tmp/ran"], network=NONE, timeout_s=30)).stdout_tail  # noqa: S108
+    ran = run(box.exec(["cat", "/tmp/ran"], timeout_s=30)).stdout_tail  # noqa: S108
     assert {"new", "old", "project", "p"} <= set(ran.split())  # `p`: the build tool's .pth
 
     kept = {p.name: p for p in store.glob("*/*")}

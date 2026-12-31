@@ -33,8 +33,8 @@ import docker
 
 from mpilot.config import SandboxSettings
 from mpilot.core.errors import SandboxDestroyedError
-from mpilot.core.types import NetworkMode, RunId, new_run_id
-from mpilot.sandbox.base import ContainerRuntime, ResourceLimits, SandboxSpec
+from mpilot.core.types import RunId, new_run_id
+from mpilot.sandbox.base import ContainerRuntime, ExecResult, ResourceLimits, SandboxSpec
 from mpilot.sandbox.cache import cache_key
 from mpilot.sandbox.disk import check_runs_filesystem
 from mpilot.sandbox.driver import DockerDriver, DockerSandbox
@@ -357,10 +357,14 @@ def _run_gateway(client: docker.DockerClient, run_id: RunId) -> str:
     raise RuntimeError("the run network has no IPv4 subnet")
 
 
-async def _probe(box: DockerSandbox, network: NetworkMode, ask: Mapping[str, Any]) -> Any:
-    result = await box.exec(
-        ["python", "-c", PROBE, json.dumps(ask)], network=network, timeout_s=_TIMEOUT_S
-    )
+async def _fetch(box: DockerSandbox, argv: Sequence[str]) -> ExecResult:
+    hosts = frozenset(SandboxSettings().egress_allowlist)
+    return (await box.fetch(argv, files={}, hosts=hosts, timeout_s=_TIMEOUT_S)).result
+
+
+async def _probe(box: DockerSandbox, ask: Mapping[str, Any], *, install: bool = False) -> Any:
+    argv = ["python", "-c", PROBE, json.dumps(ask)]
+    result = await (_fetch(box, argv) if install else box.exec(argv, timeout_s=_TIMEOUT_S))
     lines = result.stdout_tail.strip().splitlines()
     if result.exit_code != 0 or not lines:
         raise RuntimeError(
@@ -377,7 +381,7 @@ def _failed(names: Sequence[str], exc: BaseException) -> list[CheckResult]:
 async def _check_work(box: DockerSandbox, platform: str) -> list[CheckResult]:
     ask = {"dns": [_LOOKUP], "tcp": [[_OUTSIDE_HOST, 443]]}
     try:
-        return judge_work(await _probe(box, NetworkMode.NONE, ask), platform=platform)
+        return judge_work(await _probe(box, ask), platform=platform)
     except Exception as exc:  # fail closed: whatever went wrong, nothing here was shown
         return _failed((WORK_GVISOR, WORK_NETWORK, WORK_HARDENED), exc)
 
@@ -387,7 +391,7 @@ async def _check_install(
 ) -> list[CheckResult]:
     try:
         # the first command makes the run network, whose gateway is then known
-        await _probe(box, NetworkMode.REGISTRY, {})
+        await _probe(box, {}, install=True)
         gateway = await asyncio.to_thread(_run_gateway, client, run_id)
         bridge = await asyncio.to_thread(_host_on_run_network, client, run_id, platform)
         host = [gateway, *await asyncio.to_thread(_outside_addresses, client)]
@@ -396,7 +400,7 @@ async def _check_install(
             "tcp": [[_OUTSIDE_HOST, 443], *([a, p] for a in host for p in _HOST_PORTS)],
             "connect": list(_UNLISTED),
         }
-        seen = await _probe(box, NetworkMode.REGISTRY, ask)
+        seen = await _probe(box, ask, install=True)
         record = box.last_egress
         denials = [str(d.reason) for d in record.denials] if record is not None else []
         return judge_install(seen, platform=platform, host=host, denials=denials, bridge=bridge)
@@ -414,8 +418,7 @@ async def _check_teardown(
     installs: list[asyncio.Future[Any]] = []
 
     def install(argv: list[str]) -> None:
-        running = box.exec(argv, network=NetworkMode.REGISTRY, timeout_s=_TIMEOUT_S)
-        installs.append(asyncio.ensure_future(running))
+        installs.append(asyncio.ensure_future(_fetch(box, argv)))
 
     try:
         install(["sleep", "30"])

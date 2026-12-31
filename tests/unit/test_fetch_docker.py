@@ -20,7 +20,7 @@ from typing import Any
 
 import docker
 import pytest
-from docker_helpers import NONE, Runner, client, make_spec, run, run_id  # noqa: F401
+from docker_helpers import Runner, client, make_spec, run, run_id  # noqa: F401
 from test_install_docker import PROBE, driver_for, of_run, refs  # noqa: F401
 
 from mpilot.core.types import RunId
@@ -281,7 +281,7 @@ def test_scripts_run_only_without_the_network(
     result = npm_install(box, workspace, REPO, run)
     assert result.exit_code == 0, result.stderr_tail
     assert in_cache(box) == ""
-    who = run(box.exec(["cat", "/tmp/ran"], network=NONE, timeout_s=30)).stdout_tail.split()  # noqa: S108
+    who = run(box.exec(["cat", "/tmp/ran"], timeout_s=30)).stdout_tail.split()  # noqa: S108
     assert {"root-preinstall", "evil-postinstall", "a-postinstall", "local-postinstall"} <= {*who}
     assert (workspace / "node_modules" / "evil" / "package.json").is_file()
 
@@ -489,5 +489,5 @@ def test_ordinary_repositories_install_completely(
     assert (tool / "made").exists()
     assert in_cache(box) == ""
     assert (workspace / "package-lock.json").exists() is (name != "lockfile switched off")
-    left = run(box.exec(["sh", "-c", "ls -d /tmp/tmp.*"], network=NONE, timeout_s=30))
+    left = run(box.exec(["sh", "-c", "ls -d /tmp/tmp.*"], timeout_s=30))
     assert left.stdout_tail == ""  # the copy of npm's index

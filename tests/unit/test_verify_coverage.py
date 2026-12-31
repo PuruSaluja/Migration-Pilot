@@ -94,7 +94,7 @@ def measure(
 
 
 def ran(box: ScriptedSandbox) -> list[str]:
-    return [c for c, _, _ in box.commands if not c.startswith(("rm ", "test ", PY + " -c"))]
+    return [c for c, _ in box.commands if not c.startswith(("rm ", "test ", PY + " -c"))]
 
 
 # ---------------------------------------------------------------- python
@@ -215,7 +215,7 @@ def test_jest_needs_no_probe() -> None:
         "npm test -- --coverage --coverageReporters=json-summary "
         "--coverageDirectory=mpilot-coverage"
     ]
-    assert "rm -rf mpilot-coverage" in [c for c, _, _ in box.commands]
+    assert "rm -rf mpilot-coverage" in [c for c, _ in box.commands]
 
 
 @pytest.mark.parametrize(
@@ -282,7 +282,7 @@ def test_a_tracked_file_is_never_removed() -> None:
     result, box = measure(files, {**has("pytest_cov"), "--cov=.": step})
     assert result.percent == 40.0
     assert box.ws.files["mpilot-coverage.json"].data == b"mine"
-    removed = " ".join(c for c, _, _ in box.commands if c.startswith("rm "))
+    removed = " ".join(c for c, _ in box.commands if c.startswith("rm "))
     assert ".coverage" not in removed.split()
 
 
@@ -319,7 +319,7 @@ def test_coverage_is_one_extra_run_after_the_three_that_are_judged() -> None:
     b, box = baseline(PY_REPO, steps)
     assert b.coverage_pct == 88.0
     assert len(b.runs) == 3
-    commands = [c for c, _, _ in box.commands if "pytest -q" in c]
+    commands = [c for c, _ in box.commands if "pytest -q" in c]
     assert [("--cov" in c) for c in commands] == [False, False, False, True]
     assert b.warnings == []
 
@@ -336,7 +336,7 @@ def test_a_baseline_that_cannot_be_used_is_not_measured() -> None:
     b, box = baseline(PY_REPO, {**has("pytest_cov"), "--junitxml": reports(bad, bad, bad)})
     assert b.problems
     assert b.coverage_pct is None
-    assert not any("--cov" in c or "import" in c for c, _, _ in box.commands)
+    assert not any("--cov" in c or "import" in c for c, _ in box.commands)
 
 
 def test_a_note_from_a_measured_run_is_kept() -> None:

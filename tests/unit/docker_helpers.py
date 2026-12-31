@@ -15,13 +15,19 @@ import docker
 import pytest
 from docker.errors import APIError
 
-from mpilot.core.types import NetworkMode, RunId, new_run_id
+from mpilot.config import SandboxSettings
+from mpilot.core.types import RunId, new_run_id
 from mpilot.sandbox import base as sb
-from mpilot.sandbox.base import CacheMode, ContainerRuntime, ResourceLimits, SandboxSpec
+from mpilot.sandbox.base import (
+    CacheMode,
+    ContainerRuntime,
+    ExecResult,
+    ResourceLimits,
+    SandboxSpec,
+)
 from mpilot.sandbox.driver import LABEL_RUN, DockerDriver, DockerSandbox
 
 IMAGE_REF = "busybox:1.36"
-NONE = NetworkMode.NONE
 
 
 @pytest.fixture(scope="session")
@@ -101,6 +107,12 @@ def sandbox(
     asyncio.run(box.destroy())
 
 
+async def fetching(box: DockerSandbox, argv: list[str], *, timeout_s: int) -> ExecResult:
+    """What `argv` does in an install container that may reach every allowlisted host."""
+    hosts = frozenset(SandboxSettings().egress_allowlist)
+    return (await box.fetch(argv, files={}, hosts=hosts, timeout_s=timeout_s)).result
+
+
 class Runner:
     """Run coroutines of one sandbox on one event loop (a sandbox is bound to its loop)."""
 
@@ -154,7 +166,7 @@ def alive(sandbox: sb.Sandbox, run: Runner) -> list[str]:
     """Pids of processes in the container besides init, its main process and the probe (and
     the probe's parent: gVisor runs an exec through one). Busybox runs a backgrounded `sleep`
     inside a forked `sh`, so names and arguments tell nothing; only the pids are compared."""
-    res = run(sandbox.exec(["sh", "-c", STRAY_PIDS], network=NONE, timeout_s=30))
+    res = run(sandbox.exec(["sh", "-c", STRAY_PIDS], timeout_s=30))
     first, *rows = res.stdout_tail.splitlines()
     own, parent = first.split()
     stray = []

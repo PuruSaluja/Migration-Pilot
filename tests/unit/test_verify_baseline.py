@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from mpilot.core.types import NetworkMode, RunId, RunStatus
+from mpilot.core.types import RunId, RunStatus
 from mpilot.detect.env import EnvDetection, detect_env
 from mpilot.models.artifacts import FileBlob
 from mpilot.models.domain import BaselineStop, TestResult, TestStage, VerifyStage
@@ -195,13 +195,12 @@ class ScriptedSandbox(FakeSandbox):
 
     ws: MemoryWorkspace = field(default_factory=MemoryWorkspace)
     steps: dict[str, Step] = field(default_factory=dict)
-    commands: list[tuple[str, NetworkMode, dict[str, str]]] = field(default_factory=list)
+    commands: list[tuple[str, dict[str, str]]] = field(default_factory=list)
 
     async def exec(
         self,
         argv: Any,
         *,
-        network: NetworkMode,
         timeout_s: int,
         cwd: str = "/workspace",
         env: Mapping[str, str] | None = None,
@@ -209,7 +208,7 @@ class ScriptedSandbox(FakeSandbox):
         assert not self.is_frozen
         assert list(argv[:2]) == ["sh", "-c"]
         command = argv[2]
-        self.commands.append((command, network, dict(env or {})))
+        self.commands.append((command, dict(env or {})))
         if command.startswith(("rm -f ", "rm -rf ")):
             for name in command.split()[2:]:  # the fake of `rm`: a file, or a whole folder
                 for path in [p for p in self.ws.files if p == name or p.startswith(name + "/")]:
@@ -282,12 +281,11 @@ def test_a_green_repo_records_p0_the_count_and_the_test_file_hashes() -> None:
     assert [s.stage for s in b.stages] == [VerifyStage.INSTALL]
 
 
-def test_only_the_fetch_gets_the_registry_and_tests_run_three_times() -> None:
+def test_packages_are_fetched_and_installed_once_and_tests_run_three_times() -> None:
     _, box = baseline_of(PY_REPO, {"--junitxml": reports(GREEN, GREEN, GREEN)})
-    assert {net for _, net, _ in box.commands} == {NetworkMode.NONE}
-    assert len([c for c, _, _ in box.commands if "pip install" in c]) == 1
+    assert len([c for c, _ in box.commands if "pip install" in c]) == 1
     assert len(box.fetches) == 1
-    test_runs = [(c, e) for c, _, e in box.commands if "--junitxml" in c]
+    test_runs = [(c, e) for c, e in box.commands if "--junitxml" in c]
     assert len(test_runs) == 3
     assert all(e["CI"] == "true" for _, e in test_runs)
 
@@ -307,7 +305,7 @@ def test_a_report_name_the_repo_already_uses_is_not_touched() -> None:
     b, box = baseline_of(files, {"--junitxml": step})
     assert b.problems == []
     assert box.ws.files["mpilot-junit.xml"].data == b"<mine/>"
-    assert not any("mpilot-junit.xml" in c for c, _, _ in box.commands)
+    assert not any("mpilot-junit.xml" in c for c, _ in box.commands)
 
 
 def test_a_failed_install_is_a_stored_red_baseline_with_no_test_runs() -> None:
@@ -326,7 +324,7 @@ def test_a_red_build_or_typecheck_stops_before_the_tests(stage: VerifyStage) -> 
     assert b.red_stage is stage
     assert b.end_status() is RunStatus.END_BASELINE_RED
     assert b.runs == []
-    assert not any("jest" in c and "reporters" in c for c, _, _ in box.commands)
+    assert not any("jest" in c and "reporters" in c for c, _ in box.commands)
 
 
 def test_a_red_test_ends_the_baseline_red() -> None:
@@ -354,7 +352,7 @@ def test_without_a_report_or_a_log_summary_there_is_no_result() -> None:
 def test_a_timed_out_suite_is_not_run_again() -> None:
     b, box = baseline_of(PY_REPO, {"--junitxml": lambda _: done(-1, "", timed_out=True)})
     assert b.end_status() is RunStatus.END_BASELINE_RED
-    assert len([c for c, _, _ in box.commands if "--junitxml" in c]) == 1
+    assert len([c for c, _ in box.commands if "--junitxml" in c]) == 1
 
 
 def test_a_report_the_run_did_not_write_is_never_read() -> None:
@@ -412,7 +410,7 @@ def test_an_overridden_command_is_read_from_its_whole_output(text: str, stops: l
     box = sandbox_for(PY_REPO, {"make test": logs(text)})
     b = asyncio.run(run_baseline(box, box.ws, env, tree, run_id=RUN))
     assert [p.kind.value for p in b.problems] == stops
-    ran = next(c for c, _, _ in box.commands if "make test" in c)
+    ran = next(c for c, _ in box.commands if "make test" in c)
     assert ran == "{\nmake test && make more\n} > mpilot-test.log 2>&1"
     assert "mpilot-test.log" not in box.ws.files
     assert b.end_status() is (RunStatus.END_ESCALATED if stops else None)
@@ -467,7 +465,7 @@ def test_jests_resolved_config_names_setup_files_and_is_kept() -> None:
     assert "setup/env.js" in b.test_file_hashes  # no pattern matches it: jest named it
     assert b.runner_config is not None
     assert "setup/env.js" in b.runner_config
-    commands = [c for c, _, _ in box.commands]
+    commands = [c for c, _ in box.commands]
     install = next(i for i, c in enumerate(commands) if "npm ci" in c)
     asked = next(i for i, c in enumerate(commands) if "--showConfig" in c)
     build = next(i for i, c in enumerate(commands) if "npm run build" in c)
@@ -564,7 +562,7 @@ def test_an_overridden_command_with_no_summary_has_no_result() -> None:
 def test_nothing_else_runs_after_a_failed_install() -> None:
     b, box = baseline_of(NODE_REPO, {"npm ci": lambda _: done(1, "ERESOLVE")})
     assert b.red_stage is VerifyStage.INSTALL
-    assert [c.rpartition("; ")[2] for c, _, _ in box.commands] == ["npm ci"]
+    assert [c.rpartition("; ")[2] for c, _ in box.commands] == ["npm ci"]
 
 
 def test_the_test_count_is_the_highest_of_the_runs() -> None:

@@ -25,7 +25,6 @@ from test_fetch_docker import (  # noqa: F401
 )
 from test_install_docker import refs  # noqa: F401
 
-from mpilot.core.types import NetworkMode
 from mpilot.detect.env import detect_env
 from mpilot.sandbox.driver import DockerSandbox
 from mpilot.sandbox.workspace import HostWorkspace
@@ -148,13 +147,13 @@ def test_first_lockfile_then_frozen_then_a_bump(
 
     first = go(files, update_lock=lock in files)
     assert b"tool" in first
-    ran_offline = run(box.exec(["cat", "/tmp/ran"], network=NetworkMode.NONE, timeout_s=30))  # noqa: S108
+    ran_offline = run(box.exec(["cat", "/tmp/ran"], timeout_s=30))  # noqa: S108
     who = {*ran_offline.stdout_tail.split()}
     assert {"tool", "root"} <= who
     assert ({"hooks", "plugin"} <= who) is (files is PNPM)
 
     listing = ["sh", "-c", "ls -A /cache/pnpm-config 2>/dev/null | wc -l"]
-    kept = run(box.exec(listing, network=NetworkMode.NONE, timeout_s=30)).stdout_tail
+    kept = run(box.exec(listing, timeout_s=30)).stdout_tail
     assert kept.strip() == ("1" if files is PNPM else "0")
 
     assert go({**files, lock: first}) == first

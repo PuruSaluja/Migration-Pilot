@@ -140,13 +140,6 @@ class StopReason(StrEnum):
     TOOL_CALL_CAP = "tool_call_cap"  # a tool call after the cap refusal (§8.3, §9.1)
 
 
-class NetworkMode(StrEnum):
-    """Sandbox container network mode (§9.3)."""
-
-    NONE = "none"
-    REGISTRY = "registry"
-
-
 # ---------------------------------------------------------------- run state
 
 

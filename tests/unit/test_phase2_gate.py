@@ -29,7 +29,7 @@ from test_verify_baseline import PY_REPO, RUN, detection, done, junit_xml
 
 from mpilot.config import BaselineSettings, SandboxSettings
 from mpilot.core.errors import PathEscapeError
-from mpilot.core.types import NetworkMode, new_run_id
+from mpilot.core.types import new_run_id
 from mpilot.models.artifacts import ArtifactRules
 from mpilot.models.domain import BaselineStop
 from mpilot.sandbox.base import CacheMode, ExecResult, ResourceLimits, SandboxSpec
@@ -118,7 +118,7 @@ class DiskSandbox(FakeSandbox):
     path: Path = Path("/nonexistent")
     steps: dict[str, Step] = field(default_factory=dict)
 
-    async def exec(self, argv: Any, *, network: NetworkMode, **_: Any) -> ExecResult:
+    async def exec(self, argv: Any, **_: Any) -> ExecResult:
         assert not self.is_frozen
         command = argv[2]
         if command.startswith("rm "):
