@@ -562,7 +562,30 @@ def test_an_overridden_command_with_no_summary_has_no_result() -> None:
 def test_nothing_else_runs_after_a_failed_install() -> None:
     b, box = baseline_of(NODE_REPO, {"npm ci": lambda _: done(1, "ERESOLVE")})
     assert b.red_stage is VerifyStage.INSTALL
-    assert [c.rpartition("; ")[2] for c, _ in box.commands] == ["npm ci"]
+    assert [c.rpartition("; ")[2] for c, _ in box.commands if not c.startswith("head ")] == [
+        "npm ci"
+    ]
+
+
+def test_what_we_say_about_an_install_is_a_warning() -> None:
+    """Also if the install hid its failure: nothing else would show it. What scripts print is not
+    ours, however it looks."""
+    asked = '{"name": "tool", "version": "1", "method": "GET", "url": "https://x.example/y"}'
+    answer = done().model_copy(update={"stdout_tail": asked})
+    forged = "".join(f"[mpilot] fake {n}\n" for n in range(300))
+    printed = done().model_copy(update={"stderr_tail": forged})
+    b, _ = baseline_of(NODE_REPO, {"head -c": lambda _: answer, "npm ci": lambda _: printed})
+    assert any(w.startswith("tool@1 wants to download while it installs") for w in b.warnings)
+    assert not any("fake" in w for w in b.warnings)
+
+
+def test_the_packages_that_may_download_reach_the_install() -> None:
+    url = "https://github.com/o/r/releases/download/v1/x"
+    asked = json.dumps({"name": "tool", "version": "1", "method": "GET", "url": url})
+    answer = done().model_copy(update={"stdout_tail": asked})
+    steps = {"head -c": lambda _: answer}
+    _, box = baseline_of(NODE_REPO, steps, allow_downloads=frozenset({"tool"}))
+    assert len(box.fetches) == 2
 
 
 def test_the_test_count_is_the_highest_of_the_runs() -> None:

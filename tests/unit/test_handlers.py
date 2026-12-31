@@ -197,7 +197,8 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
     (tmp_path / "runs").mkdir()
     store = SqliteRunStore.open(tmp_path / "mpilot.db")
     config = Config()
-    config = config.model_copy(update={"sandbox": config.sandbox.model_copy(update={"disk_gb": 3})})
+    sandbox = config.sandbox.model_copy(update={"disk_gb": 3, "allow_downloads": ["electron"]})
+    config = config.model_copy(update={"sandbox": sandbox})
     made = World(tmp_path, store, config)
 
     async def run_baseline(sb: Any, ws: Any, detection: Any, tree: Any, **kw: Any) -> d.Baseline:
@@ -258,6 +259,7 @@ def test_the_baseline_gets_the_configured_rules(world: World) -> None:
     [call] = world.baselines
     assert call["runs"] == world.config.baseline.runs
     assert call["max_flaky_pct"] == world.config.baseline.max_flaky_pct
+    assert call["allow_downloads"] == {"electron"}
     assert call["sb"] is world.sandboxes.boxes[0]
     assert call["tree"].commit == world.store.get_run(run_id).base_sha
     assert call["detection"].profile == world.store.get_run(run_id).env

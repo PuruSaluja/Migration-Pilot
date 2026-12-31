@@ -115,6 +115,10 @@ DEFAULT_EGRESS_ALLOWLIST: tuple[str, ...] = (
 )
 
 
+#: The name of a package on npm.
+NPM_NAME = r"^(@[a-z0-9~-][a-z0-9._~-]*/)?[A-Za-z0-9~-][A-Za-z0-9._~-]*$"
+
+
 class DriverSettings(_Section):
     """§10.1: the lease of the process that drives a run."""
 
@@ -134,6 +138,10 @@ class SandboxSettings(_Section):
     #: The only hosts an install container can reach, through the egress proxy on port 443
     #: (§9.3 Network). Exact names, no wildcards; a subset of `DEFAULT_EGRESS_ALLOWLIST`.
     egress_allowlist: list[str] = Field(default_factory=lambda: list(DEFAULT_EGRESS_ALLOWLIST))
+
+    #: npm packages whose install scripts get what they download: mpilot downloads it, and
+    #: only release files on GitHub and packages on npm (§9.3).
+    allow_downloads: list[Annotated[str, Field(pattern=NPM_NAME)]] = Field(default_factory=list)
 
     @field_validator("egress_allowlist")
     @classmethod

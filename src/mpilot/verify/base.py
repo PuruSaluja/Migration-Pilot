@@ -36,6 +36,7 @@ class Verifier(Protocol):
         run_id: RunId,
         runs: int = 3,
         max_flaky_pct: float = 5.0,
+        allow_downloads: frozenset[str] = frozenset(),
     ) -> Baseline:
         """FR-4: install -> build -> typecheck -> test `runs` times on the unmodified repo
         (plus one coverage run, D4, P2-18). `tree` is the base commit (the mirror) and `ws`

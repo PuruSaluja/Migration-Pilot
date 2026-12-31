@@ -968,6 +968,7 @@ class StaticVerifier:
         run_id: RunId,
         runs: int = 3,
         max_flaky_pct: float = 5.0,
+        allow_downloads: frozenset[str] = frozenset(),
     ) -> Baseline:
         return self.baseline_result
 

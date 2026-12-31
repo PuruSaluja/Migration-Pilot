@@ -4,12 +4,22 @@
 Phase 3: Deterministic path (B0, B1) (Phase 2 gate passed 2026-12-27)
 
 ## Next task
-[OPUS] P2-22e: a package that downloads something in its install script is named, and the owner can allow it by name (see its row); due before P3-07. P2-22j (corepack) is due before P3-08. P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o and P2-22f can run any time.
+[SONNET] P3-07: bump with npm, including family bumps (see its row). P2-22j (corepack) is due before P3-08. P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o and P2-22f can run any time.
 
 ## In progress
 (none)
 
 ## Done
+- P2-22e (2026-12-31): no command can get a network any more, and packages that download something while they install are named and can be allowed (SPEC §9.3, NFR-6, §11.3). `NetworkMode` and the `network` argument of `Sandbox.exec` are gone; only `fetch` has a network. New `verify/downloads.py`, `node_downloads.js` (runs among the install scripts) and `node_get.js` (our downloader), setting `sandbox.allow_downloads` (empty by default); SPEC §9.3 + §20 row, docs/architecture.md, docs/decisions.md. Ran on Opus 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
+  - Owner decision (2026-12-31): for an allowed package mpilot downloads the file itself, and the install starts over with it, still offline.
+  - `test_downloads_docker.py`: npm, pnpm, yarn 1 and yarn 2 to 4 (`node_modules` and Plug'n'Play), against a stand-in for GitHub: not allowed is named and nothing is asked for; allowed gets its file; another package does not.
+  - Checked against the real GitHub through the real proxy (network-marked tests): `better-sqlite3` 11.10.0, `sharp` 0.32.6 and `electron` 31.7.7 are named, and install once allowed.
+  - Found on the way: our downloader named port 80 in the Host header; `electron` could not make a cache of its own, so scripts get a writable one.
+  - `[mpilot]` notes about missing downloads are also warnings of the baseline, since an install can hide the failure. They never come from the install's output, which scripts can write to.
+  - Limits: only GitHub release files and npm packages can be allowed (not, for example, the browsers of Cypress and Playwright); only what goes through Node's own `http`, `https` or `fetch` is seen, so a Python build that downloads fails with pip's own message; up to 4 installs and 20 files; a repository that commits what an install makes cannot start over, and if only one of its workspace packages commits its `node_modules`, a script that hides its failure can be missed.
+  - Residual risk once the owner allows any package (SPEC §9.3): scripts can forge the notes, and so send a little out through the choice of addresses.
+  - spec-reviewer ran before the commit and asked for changes twice: it found no way for code of others to get a network, but starting over did nothing in a repository with `node_modules` in a test fixture and could delete committed yarn files; a long `Content-Type` ended the run; the hook could break scripts started with few variables; and scripts could forge our warnings. All fixed, with tests; it then approved.
+  - Checks: ruff, format, mypy --strict (115 files) clean; full suite 256 + 97 + 6,709 passed, 15 skipped; after the last review fixes the fast group and every Docker test through the changed files ran again (30 passed, with the real packages). All mutations tried on the new Python code are caught. Four PDM and Poetry tests failed once by chance: they looked for `9999`, and a random hash contained it; fixed.
 - P2-22g (2026-12-30): the fetch for yarn berry (SPEC §9.3, NFR-6), the last package manager without one. New `verify/fetch_yarn.py` (the plan) and `verify/yarn_answers.js` (runs in containers); the Node images have yarn 2.4.2, 3.8.7 and 4.19.0 in `/opt/yarn-berry`, pinned by hash (`images/digests.lock` renewed); SPEC §9.3 + §20 row, docs/architecture.md. Ran on Opus 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
   - The row asked to check first whether the cache and lockfile of a yarn of ours fit the repository's: they do not (cache keys `7`, `8` and `10c0`). So the fetch keeps what the registry answered, and the repository's own yarn makes its cache and lockfile from that, offline.
   - Across major versions that is not enough either: yarn 2 and 3 also download optional packages for other systems. Hence one yarn per major version.

@@ -316,6 +316,7 @@ async def run_baseline(
     run_id: RunId,
     runs: int = 3,
     max_flaky_pct: float = 5.0,
+    allow_downloads: frozenset[str] = frozenset(),
 ) -> Baseline:
     """`Verifier.baseline` (see `verify/base.py`). Raises ValueError for fewer than two runs
     (one cannot show a flaky test) and `UnreadableError` for a checkout that cannot be walked
@@ -327,13 +328,10 @@ async def run_baseline(
     rules = ArtifactRules(fixed_dirs=INSTALLED_DIRS, tracked=paths)
     checkout = await walk(sb, ws, rules)  # the test files' hashes: before anything runs
 
-    stages = [
-        _stage_result(
-            VerifyStage.INSTALL,
-            await install(sb, ws, detection, tree),
-        )
-    ]
-    warnings = list(sb.warnings)
+    installed = await install(sb, ws, detection, tree, allow_downloads=allow_downloads)
+    stages = [_stage_result(VerifyStage.INSTALL, installed)]
+    # What we have to say about it: the log is cut, and an install can hide a failure.
+    warnings = [*sb.warnings, *installed.notes]
     resolved: ResolvedConfig | None = None
     if stages[0].passed:
         resolved = await _resolved_config(sb, ws, detection, paths, warnings)

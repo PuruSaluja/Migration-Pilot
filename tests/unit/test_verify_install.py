@@ -19,6 +19,7 @@ from mpilot.detect.env import DetectOverrides, detect_env
 from mpilot.models.artifacts import FileBlob
 from mpilot.sandbox.base import ExecResult
 from mpilot.testing.infra_doubles import BlobTree, FakeSandbox, MemoryWorkspace
+from mpilot.verify.downloads import NOTHING, before
 from mpilot.verify.fetch_node import (
     _BEFORE_NPM,
     _BEFORE_PNPM,
@@ -69,7 +70,7 @@ def test_a_repository_with_a_lockfile() -> None:
     [(argv, _, hosts)] = box.fetches
     assert "ci" in argv
     assert hosts == NPM_HOSTS
-    [(_, _, command)] = box.execs
+    (_, _, command), _asked = box.execs
     assert command.endswith("; npm ci")
     assert "npm_config_offline=true" in command
     assert ws.files["package-lock.json"].data == LOCK
@@ -338,7 +339,7 @@ def test_yarn_berry_installs_without_the_network() -> None:
     [(argv, _, hosts)] = box.fetches
     assert "/opt/yarn-berry/3.js" in argv
     assert hosts == NPM_HOSTS
-    [(_, _, command)] = box.execs
+    (_, _, command), _asked = box.execs
     assert command.endswith("; yarn install --immutable")
 
 
@@ -369,8 +370,8 @@ def test_pnpm_with_a_lockfile() -> None:
     assert argv[2].startswith(_GUARD)
     assert argv[5:] == ("fetch", "--ignore-scripts", "--ignore-pnpmfile")
     assert hosts == NPM_HOSTS
-    [(_, _, command)] = box.execs
-    assert command == f"{_BEFORE_PNPM}pnpm install --frozen-lockfile"
+    (_, _, command), _asked = box.execs
+    assert command == f"{_BEFORE_PNPM}{before(NOTHING)}pnpm install --frozen-lockfile"
 
 
 @pytest.mark.parametrize("files", [{}, {"pnpm-lock.yaml": PNPM_LOCK}], ids=["first", "bump"])
@@ -493,7 +494,7 @@ def test_plugins_are_kept_under_what_was_asked_for() -> None:
     assert f"cp -R /cache/pnpm-config/{one} node_modules/.pnpm-config" in command
     assert command.endswith("pnpm install --frozen-lockfile")
     assert folder("1.0.0+sha512-y")[0] != one
-    assert folder(None) == ("", f"{_BEFORE_PNPM}pnpm install --frozen-lockfile")
+    assert folder(None) == ("", f"{_BEFORE_PNPM}{before(NOTHING)}pnpm install --frozen-lockfile")
     assert folder(None, "1.0.0+sha512-x") == (one, command)
     assert folder("1.0.0+sha512-x", "2.0.0+sha512-z") == (one, command)  # the workspace file wins
 
@@ -525,8 +526,8 @@ def test_yarn_with_a_lockfile() -> None:
     assert argv[2].startswith(_GUARD)
     assert "process.env.YARN_IGNORE_PATH = '1'" in argv[2]
     assert argv[5:] == ("install", "--frozen-lockfile", "--ignore-scripts", "--non-interactive")
-    [(_, _, command)] = box.execs
-    assert command == f"{_BEFORE_YARN}yarn install --frozen-lockfile"
+    (_, _, command), _asked = box.execs
+    assert command == f"{_BEFORE_YARN}{before(NOTHING)}yarn install --frozen-lockfile"
 
 
 def test_yarn_that_writes_a_lockfile() -> None:

@@ -5,7 +5,7 @@
 //
 // Yarn gets a real HTTP answer, from a server in its own process at a socket in a new folder.
 'use strict';
-{
+if (process.env.MPILOT_CACHE) { // a tool may start Node with other variables
   const crypto = require('node:crypto');
   const fs = require('node:fs');
   const http = require('node:http');

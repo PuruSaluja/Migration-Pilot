@@ -53,6 +53,9 @@ egress_allowlist = [
   "objects.githubusercontent.com",
   "release-assets.githubusercontent.com",
 ]
+# npm packages that download something while they install, such as ["electron"]. The install has no
+# network, so mpilot downloads it for them: only GitHub release files and npm packages
+allow_downloads = []
 
 [detect]                    # FR-3, §9.4: replaces what detection finds (all unset = detect)
 # Precedence: `mpilot detect/run --test-cmd` > these > CI config > heuristics. Each command is

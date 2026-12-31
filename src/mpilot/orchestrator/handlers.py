@@ -82,7 +82,7 @@ async def measure_baseline(ctx: Ctx) -> StepResult:
 
 
 async def _run_baseline(ctx: Ctx) -> Baseline:
-    run, bench, settings = ctx.run, ctx.bench, ctx.bench.host.config.baseline
+    run, bench, config = ctx.run, ctx.bench, ctx.bench.host.config
     env = _environment(run)
     detection = await bench.detect(run.request, env)
     sandbox, workspace = await bench.sandbox(env)
@@ -94,8 +94,9 @@ async def _run_baseline(ctx: Ctx) -> Baseline:
             detection,
             bench.base_tree,
             run_id=run.id,
-            runs=settings.runs,
-            max_flaky_pct=settings.max_flaky_pct,
+            runs=config.baseline.runs,
+            max_flaky_pct=config.baseline.max_flaky_pct,
+            allow_downloads=frozenset(config.sandbox.allow_downloads),
         )
     except UnreadableError as exc:
         raise MpilotError(f"the checkout cannot be read: {exc}") from exc
