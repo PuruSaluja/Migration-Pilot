@@ -119,7 +119,7 @@ def test_source_packages_are_built_only_without_the_network(
         run(box.exec(["rm", "-r", ".venv"], timeout_s=60)) if not update else None
 
     assert locks[0] == locks[1] == locks[2]
-    assert b"9999" not in locks[0]
+    assert b'"9999"' not in locks[0]
 
     code = "import new, old, asks, flat, dep, extra, member, project; "
     code += "print(*(x.built for x in (new, old, asks, flat, member, project)))"

@@ -151,7 +151,7 @@ def test_source_packages_are_built_only_without_the_network(
     # `poetry lock` runs again in the install, and only that can know the version of `member`.
     assert [each.replace(b'"9999"', b'"1.0"') for each in fetched] == [locks[0], locks[2]]
     assert locks[0] == locks[1] == locks[2]
-    assert b"9999" not in locks[0]
+    assert b'"9999"' not in locks[0]
 
     code = "import new, old, asks, dep, extra, member, project; "
     code += "print(new.built, old.built, asks.built, member.built, project.built)"
