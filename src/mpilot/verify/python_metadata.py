@@ -15,12 +15,13 @@ import configparser
 import posixpath
 import re
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
 from packaging.markers import InvalidMarker, Marker
 from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from mpilot.policy.gate import TreeReader
 
@@ -30,6 +31,12 @@ _NAME: Final = re.compile(r"(?=.{1,200}$)[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9
 _VERSION: Final = re.compile(r"[A-Za-z0-9.!+_-]{1,100}")
 _EXTRA: Final = re.compile(r"[\w.-]*(?::[^\n]*)?")
 _LISTS: Final = ("install_requires", "setup_requires")
+
+#: What of `[project]` says what it depends on.
+PROJECT_SETTINGS: Final = (
+    *("name", "version", "description", "requires-python", "dependencies"),
+    *("optional-dependencies", "dynamic"),
+)
 
 #: Limits for one project. All its requirements together, in characters; each counts for more than
 #: its text, so that a million empty ones reach the limit too.
@@ -253,6 +260,44 @@ def table_in(value: Any, *keys: str) -> dict[str, Any]:
     for key in keys:
         value = value.get(key) if isinstance(value, dict) else None
     return value if isinstance(value, dict) else {}
+
+
+def requires_python_line(settings: Mapping[str, Any]) -> bytes:
+    """A line for PKG-INFO, if the project says it as it should."""
+    wanted = table_in(settings, "project").get("requires-python")
+    if not isinstance(wanted, str) or not wanted:
+        return b""
+    try:
+        return f"Requires-Python: {SpecifierSet(wanted)}\n".encode()
+    except InvalidSpecifier:
+        return b""
+
+
+def poetry_dependencies(settings: Mapping[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """What a project depends on in Poetry's own way: a table, or a list of them with markers."""
+    poetry = table_in(settings, "tool", "poetry")
+    groups = table_in(poetry, "group").values()
+    for table in (
+        table_in(poetry, "dependencies"),
+        table_in(poetry, "dev-dependencies"),
+        *(table_in(group, "dependencies") for group in groups),
+    ):
+        for name, value in table.items():
+            for each in value if isinstance(value, list) else [value]:
+                if isinstance(each, dict):
+                    yield name, each
+
+
+def standard_requirements(settings: Mapping[str, Any]) -> list[str]:
+    """What it depends on in the way of the standards."""
+    project = table_in(settings, "project")
+    lists = [
+        project.get("dependencies"),
+        *table_in(project, "optional-dependencies").values(),
+        *table_in(settings, "dependency-groups").values(),
+    ]
+    lines = [line for each in lists if isinstance(each, list) for line in each]
+    return [line for line in lines if isinstance(line, str)]
 
 
 def _strings(value: Any) -> list[str]:

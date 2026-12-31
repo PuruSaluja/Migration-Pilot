@@ -4,12 +4,21 @@
 Phase 3: Deterministic path (B0, B1) (Phase 2 gate passed 2026-12-27)
 
 ## Next task
-[OPUS] P2-22i: the fetch without other people's code, for PDM (see its row). P2-22g and e follow; all are due before P3-07. P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o and P2-22f can run any time.
+[OPUS] P2-22g: the fetch without other people's code, for yarn berry (see its row). P2-22e follows; both are due before P3-07. P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o and P2-22f can run any time.
 
 ## In progress
 (none)
 
 ## Done
+- P2-22i (2026-12-30): the fetch for PDM (SPEC §9.3, NFR-6). New `verify/fetch_pdm.py` (the plan), `verify/pdm_fetch.py` and `verify/pdm_offline.py` (run in containers) and `verify/index_answers.py` (the kept answers of the index, taken out of `poetry_offline.py`; PDM and Poetry share it, and it now works on streams, since a package can be larger than the memory); SPEC §9.3 + §20 row, docs/architecture.md. Ran on Opus 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
+  - As for Poetry: PDM itself resolves and downloads, in a process in which the kernel refuses every other program, with those of its functions replaced that would build a source package, load a plugin or run one of the project's `[tool.pdm.scripts]`. The install runs offline with the answers the fetch kept, packages included.
+  - `test_fetch_pdm_docker.py`, Python 3.9 and 3.13, with hostile packages, a plugin, scripts and an index that forbids caching: nothing runs in the fetch, all of it runs in the install; with the protections taken out they do run (the control).
+  - Checked by hand through the real proxy and index: one project each on Python 3.9, 3.12 and 3.13 (one with a source not named `pypi` and a path project that depends on another); the lockfiles were identical to those plain `pdm lock` writes.
+  - Found on the way: the extra offline `pdm lock` made a `__pypackages__` folder, which the owner's install then used instead of `.venv`. It now makes no environment at all.
+  - Limits: the install command must consist of `pdm lock`, `pdm install` and `pdm sync` with known options, else the detected one is fetched for, and the message says so; `use_uv` and `install.cache` are off in our install; build needs that only a backend's code asks for are known for `wheel`, `editables` and a project's `setup_requires`; at most 100 projects are read; a password a repository has in `[[tool.pdm.source]]` is copied to the fetch, since PDM compares the hash of that table with the lockfile's; a command such as `pdm lock && make install` can fail offline when newer versions exist than the ones fetched.
+  - spec-reviewer ran before the commit and asked for changes twice: it found no way to run code in the fetch, but the options of the extra `pdm lock` and of `pdm sync` were not the command's own; with a source not named `pypi` packages were not kept for the install; paths of a nested project were resolved from the root; and after the first fixes `pdm lock --check` let the fetch replace a committed lockfile. All fixed, with tests; it then approved.
+  - Checks: ruff, format, mypy --strict (113 files) clean; full suite 231 + 97 + 6,621 passed, 12 skipped; the mutations tried on the new code are all caught (one of them by Poetry's tests).
+  - Not from this task, for the owner to decide: `/tmp` in the sandbox is mounted `noexec`, so a source package whose build tool has compiled modules cannot be built (seen with PyYAML from source, which needs Cython).
 - P2-22d (2026-12-30): the fetch for Poetry (SPEC §9.3, NFR-6). New `verify/fetch_poetry.py` (the plan), `verify/poetry_fetch.py` and `verify/poetry_offline.py` (run in containers) and `verify/toml_text.py` (moved out of `fetch_uv.py`); SPEC §9.3 + §20 row, docs/architecture.md. PDM was split off as P2-22i: it works differently, and both together were more than half a day. Ran on Opus 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
   - Poetry itself resolves and downloads, in a process in which the kernel refuses every other program, with those of its functions replaced that would build a source package or load a plugin. A clean copy as for uv: a pyproject.toml of ours for the root and each `path` project, no code.
   - Poetry has no offline mode: it asks the index about every package even with a lockfile, and forgets the answers after 10 minutes. So the fetch keeps them, and in the offline install `poetry` is a shell function that starts the same Poetry with those answers.

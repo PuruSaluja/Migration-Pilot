@@ -5,9 +5,9 @@ and the lockfile instead of the workspace, and reaches only the package registry
 package cache and writes the lockfile. *Install*: the repository's own install command runs in
 the work container, which has no network; scripts run there, from what was fetched.
 
-npm, pnpm and yarn classic (`fetch_node.py`), pip (`fetch_python.py`), uv (`fetch_uv.py`) and Poetry
-(`fetch_poetry.py`) work like this. Yarn berry and PDM still install with the network open (P2-22g,
-P2-22i).
+npm, pnpm and yarn classic (`fetch_node.py`), pip (`fetch_python.py`), uv (`fetch_uv.py`), Poetry
+(`fetch_poetry.py`) and PDM (`fetch_pdm.py`) work like this. Yarn berry still installs with the
+network open (P2-22g).
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from mpilot.policy.gate import TreeReader
 from mpilot.sandbox.base import ExecResult, Sandbox, Workspace
 from mpilot.verify.fetch import FetchPlan
 from mpilot.verify.fetch_node import plan_node_fetch
+from mpilot.verify.fetch_pdm import plan_pdm_fetch
 from mpilot.verify.fetch_poetry import plan_poetry_fetch
 from mpilot.verify.fetch_python import plan_python_fetch
 from mpilot.verify.fetch_uv import plan_uv_fetch
@@ -74,6 +75,7 @@ def _plan(
         or plan_python_fetch(detection, tree, cmd)
         or plan_uv_fetch(detection, tree, cmd, update_lock)
         or plan_poetry_fetch(detection, tree, cmd, update_lock)
+        or plan_pdm_fetch(detection, tree, cmd, update_lock)
     )
 
 

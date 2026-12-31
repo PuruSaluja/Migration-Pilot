@@ -337,9 +337,8 @@ YARN_LOCK = b"# yarn lockfile v1\n"
     "files",
     [
         {"package.json": MANIFEST, "yarn.lock": YARN_LOCK, ".yarnrc.yml": b"yarnPath: ./x.cjs\n"},
-        {"pyproject.toml": b"[project]\nname='x'\n", "pdm.lock": b"", "pytest.ini": b""},
     ],
-    ids=["yarn berry", "pdm"],
+    ids=["yarn berry"],
 )
 def test_other_package_managers_still_install_as_before(files: Mapping[str, bytes]) -> None:
     _, box, _ = installed(files)
@@ -348,8 +347,8 @@ def test_other_package_managers_still_install_as_before(files: Mapping[str, byte
     assert network is NetworkMode.REGISTRY
 
 
-@pytest.mark.parametrize("name", ["uv.lock", "poetry.lock"])
-def test_uv_and_poetry_install_without_the_network(name: str) -> None:
+@pytest.mark.parametrize("name", ["uv.lock", "poetry.lock", "pdm.lock"])
+def test_other_pythons_install_without_the_network(name: str) -> None:
     files = {"pyproject.toml": b"[project]\nname='x'\nversion='1'\n", name: b"", "pytest.ini": b""}
     _, box, _ = installed(files)
     assert len(box.fetches) == 1

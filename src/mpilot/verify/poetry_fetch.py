@@ -28,7 +28,7 @@ from collections.abc import Collection
 from typing import Any
 
 from mpilot.verify.pip_fetch import ASKED_FOR_LATER, published, refuse_programs, unpack
-from mpilot.verify.poetry_offline import keep, question
+from mpilot.verify.poetry_offline import keep_response
 
 PYTHON = "/usr/local/bin/python"
 #: What builds need, with what is already fetched or on its way: a tool can need itself.
@@ -68,7 +68,7 @@ def remembering(request: Any) -> Any:
         headers = options.get("headers") or {}
         whole = method.lower() == "get" and not options.get("stream") and "Range" not in headers
         if whole and response.status_code < 500:
-            keep(question(url, headers), response)
+            keep_response(url, headers, response)
         if raise_for_status:
             response.raise_for_status()
         return response

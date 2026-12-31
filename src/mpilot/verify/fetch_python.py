@@ -2,8 +2,8 @@
 
 `pip_fetch.py` does it, in the container: it downloads what the install command asks for, and
 what the source packages among it need to be built, and runs nothing. The install then builds
-and installs from those files (`before`). uv and Poetry have a fetch of their own (`fetch_uv.py`,
-`fetch_poetry.py`), PDM has none yet (P2-22i).
+and installs from those files (`before`). uv, Poetry and PDM have a fetch of their own
+(`fetch_uv.py`, `fetch_poetry.py`, `fetch_pdm.py`).
 
 A project of the repository (`-e .`) is there with its build settings and a PKG-INFO that says
 what it depends on (`python_metadata.py`), and none of its code.
@@ -213,7 +213,7 @@ def _projects(
     named = [word for request in requests for word in request[request.index("--") + 1 :]]
     paths = tree.paths()
     projects: dict[str, Project] = {}
-    for folder in dict.fromkeys(_folder(each) for each in itertools.chain(named, lines)):
+    for folder in dict.fromkeys(folder_of(each) for each in itertools.chain(named, lines)):
         if folder is not None and not paths.isdisjoint(
             posixpath.join(folder, name) for name in ("pyproject.toml", "setup.py")
         ):
@@ -224,7 +224,7 @@ def _projects(
     return projects
 
 
-def _folder(line: str) -> str | None:
+def folder_of(line: str) -> str | None:
     """The folder a line of a requirements file installs, if it names one: `-e ./a[x]  # why`,
     `file:./a#egg=a` and `a @ file:./a` are all `a`."""
     line = re.split(r"\s[#;]", line, maxsplit=1)[0].strip()

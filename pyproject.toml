@@ -100,7 +100,7 @@ packages = ["mpilot"]
 
 # Only in the image: `verify/poetry_*.py` runs there.
 [[tool.mypy.overrides]]
-module = ["poetry.*", "cleo.*", "build.*"]
+module = ["poetry.*", "pdm.*", "unearth.*", "cleo.*", "build.*"]
 ignore_missing_imports = true
 
 # ---------------------------------------------------------------- pytest

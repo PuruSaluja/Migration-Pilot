@@ -21,6 +21,9 @@ IN_A_CONTAINER = {
     "verify/uv_fetch.py": {"os.fork", "os.execve"},
     "verify/poetry_fetch.py": set(),
     "verify/poetry_offline.py": set(),
+    "verify/pdm_fetch.py": set(),
+    "verify/pdm_offline.py": set(),
+    "verify/index_answers.py": set(),
 }
 
 # Top-level modules (and any submodule) that can start processes.

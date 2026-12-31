@@ -23,9 +23,16 @@ import requests
 from test_fetch_pip import TESTS, tree_of
 
 from mpilot.detect.env import DetectOverrides, detect_env
-from mpilot.verify import poetry_fetch, poetry_offline
+from mpilot.verify import index_answers, poetry_fetch, poetry_offline
 from mpilot.verify.fetch import PYPI_HOSTS, FetchPlan
-from mpilot.verify.fetch_poetry import _BEFORE, _PYTHON, _SCRIPTS, _read_command, plan_poetry_fetch
+from mpilot.verify.fetch_poetry import (
+    _BEFORE,
+    _OFFLINE,
+    _PYTHON,
+    _SCRIPTS,
+    _read_command,
+    plan_poetry_fetch,
+)
 from mpilot.verify.python_metadata import MAX_PYPROJECT
 
 ROOT = """[tool.poetry]
@@ -74,9 +81,16 @@ def test_a_frozen_install() -> None:
     assert plan.before == f"{_BEFORE}export MPILOT_ANSWERS={answers}; "
     assert len(answers) == 16
     assert spec_of(planned({"pyproject.toml": ROOT}))["answers"] != answers
-    assert plan.argv[:3] == ("/usr/bin/env", "POETRY_KEYRING_ENABLED=false", _PYTHON)
+    assert plan.argv[:4] == (
+        *(
+            "/usr/bin/env",
+            "POETRY_KEYRING_ENABLED=false",
+            "MPILOT_CACHE=/cache/poetry-index",
+            _PYTHON,
+        ),
+    )
     assert [name.rpartition(".")[2] for name, _ in json.loads(plan.argv[-2])] == [
-        *("pip_fetch", "poetry_offline", "poetry_fetch"),
+        *("pip_fetch", "index_answers", "poetry_offline", "poetry_fetch"),
     ]
 
 
@@ -441,7 +455,7 @@ def test_the_install_gets_a_copy_of_the_cache_that_goes_away(tmp_path: Path) -> 
                 "TMPDIR": str(tmp),
                 "TRY": "import sys; print(open(sys.argv[1]).read() == sys.stdin.read())",
             },
-            input=_SCRIPTS[1][1],
+            input=_OFFLINE,
             capture_output=True,
             text=True,
             check=False,
@@ -731,9 +745,9 @@ def answer(status: int = 200, content: bytes = b"{}", kind: str | None = "x/y") 
 @pytest.fixture
 def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     """`poetry_offline.request`, as a call."""
-    monkeypatch.setenv("POETRY_CACHE_DIR", str(tmp_path / "poetry"))
+    monkeypatch.setenv("MPILOT_CACHE", str(tmp_path / "poetry"))
     monkeypatch.setenv("MPILOT_ANSWERS", "mine")
-    monkeypatch.setattr(poetry_offline, "known", {})
+    monkeypatch.setattr(index_answers, "known", {})
     monkeypatch.setitem(sys.modules, "poetry", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "poetry.exceptions", SimpleNamespace(PoetryError=RuntimeError))
     return lambda method, url, **options: poetry_offline.request(None, method, url, **options)
@@ -773,7 +787,7 @@ def test_an_answer_is_given_again(offline: Any) -> None:
 
     answers = [answer(content=b"newer")]
     fetching(None, "get", URL)
-    poetry_offline.known.clear()  # another process
+    index_answers.known.clear()  # another process
     assert offline("get", URL).content == b"newer"
 
 
@@ -798,7 +812,7 @@ def test_other_answers_are_not_kept(
 
 
 def test_only_a_plain_get_is_answered(offline: Any) -> None:
-    poetry_offline.keep(poetry_offline.question(URL, None), answer())
+    poetry_offline.keep_response(URL, None, answer())
     assert offline("GET", URL).content == b"{}"
     for method, options in (("head", {}), ("post", {}), ("get", {"stream": True})):
         with pytest.raises(RuntimeError, match="there is no network"):
@@ -807,22 +821,21 @@ def test_only_a_plain_get_is_answered(offline: Any) -> None:
 
 def test_a_fetch_has_its_own_answers(offline: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """Another run can fetch between the fetch of this one and its install."""
-    asked = poetry_offline.question(URL, None)
-    poetry_offline.keep(asked, answer(content=b"mine"))
+    poetry_offline.keep_response(URL, None, answer(content=b"mine"))
     monkeypatch.setenv("MPILOT_ANSWERS", "another")
-    poetry_offline.keep(asked, answer(content=b"theirs"))
+    poetry_offline.keep_response(URL, None, answer(content=b"theirs"))
     monkeypatch.setenv("MPILOT_ANSWERS", "mine")
     assert offline("get", URL).content == b"mine"
 
 
 def test_an_answer_that_was_changed_is_none(offline: Any) -> None:
-    poetry_offline.keep(poetry_offline.question(URL, None), answer(content=b"mine"))
-    file = poetry_offline.folder() / hashlib.sha256(b"mine").hexdigest()
+    poetry_offline.keep_response(URL, None, answer(content=b"mine"))
+    file = index_answers.folder() / hashlib.sha256(b"mine").hexdigest()
     assert file.read_bytes() == b"mine"
     file.write_bytes(b"theirs")
     with pytest.raises(RuntimeError, match="there is no network"):
         offline("get", URL)
-    poetry_offline.keep(poetry_offline.question(URL, None), answer(content=b"mine"))
+    poetry_offline.keep_response(URL, None, answer(content=b"mine"))
     assert offline("get", URL).content == b"mine"  # the next fetch repairs it
 
 
@@ -830,30 +843,30 @@ def test_a_thread_does_not_see_half_of_the_answers(
     offline: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for each in ("a", "b"):
-        poetry_offline.keep(poetry_offline.question(URL + each, None), answer())
+        poetry_offline.keep_response(URL + each, None, answer())
     loads, sizes = json.loads, []
 
     def reading(line: bytes) -> Any:
-        sizes.append(len(poetry_offline.known))
+        sizes.append(len(index_answers.known))
         return loads(line)
 
-    monkeypatch.setattr(poetry_offline.json, "loads", reading)
+    monkeypatch.setattr(index_answers.json, "loads", reading)
     assert offline("get", URL + "a").content == b"{}"
     assert sizes == [0, 0]
-    assert len(poetry_offline.known) == 2
+    assert len(index_answers.known) == 2
 
 
 def test_an_answer_is_written_whole(offline: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """The cache is shared: a file of that name is complete from the start."""
-    folder, replace, seen = poetry_offline.folder(), os.replace, []
+    folder, replace, seen = index_answers.folder(), os.replace, []
 
     def replacing(new: str, name: Path) -> None:
         seen.append((name.exists(), Path(new).parent == folder, Path(new).read_bytes()))
         replace(new, name)
 
     monkeypatch.setattr(os, "replace", replacing)
-    poetry_offline.keep(poetry_offline.question(URL, None), answer())
-    poetry_offline.keep(poetry_offline.question(URL + "x", None), answer())  # the same content
-    assert seen == [(False, True, b"{}")]
+    poetry_offline.keep_response(URL, None, answer())
+    poetry_offline.keep_response(URL + "x", None, answer())  # the same content
+    assert seen == [(False, True, b"{}"), (True, True, b"{}")]
     names = [hashlib.sha256(b"{}").hexdigest(), "fetch-mine"]
     assert sorted(each.name for each in folder.iterdir()) == sorted(names)

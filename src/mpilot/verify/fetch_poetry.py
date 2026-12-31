@@ -21,34 +21,52 @@ from collections.abc import Iterator, Mapping
 from functools import partial
 from typing import Any, Final
 
-from packaging.specifiers import InvalidSpecifier, SpecifierSet
-
 from mpilot.detect.env import EnvDetection
 from mpilot.models.artifacts import FileBlob
 from mpilot.policy.gate import TreeReader
-from mpilot.sandbox.cache import CACHE_ENV
-from mpilot.verify.fetch import LOADER, PYPI_HOSTS, FetchPlan, copy_files, is_package, scripts
+from mpilot.sandbox.cache import CACHE_ENV, CACHE_MOUNT
+from mpilot.verify.fetch import (
+    LOADER,
+    PYPI_HOSTS,
+    FetchPlan,
+    copy_files,
+    is_package,
+    program,
+    scripts,
+)
 from mpilot.verify.fetch_python import MAX_PROJECTS, builds_of, from_git
-from mpilot.verify.python_metadata import Project, read_or_note, read_project, table_in
+from mpilot.verify.python_metadata import (
+    PROJECT_SETTINGS,
+    Project,
+    poetry_dependencies,
+    read_or_note,
+    read_project,
+    requires_python_line,
+    standard_requirements,
+    table_in,
+)
 from mpilot.verify.toml_text import toml_blob
 
 LOCK: Final = "poetry.lock"
 MAX_SCRIPTS_LENGTH: Final = 20_000  # part of the same argument as `MAX_BUILDS_LENGTH`
 MAX_MANIFESTS: Final = 1024 * 1024  # all pyproject.toml together
 _PYTHON: Final = "/opt/tools/poetry/bin/python"
-_SCRIPTS: Final = scripts("pip_fetch", "poetry_offline", "poetry_fetch")
+_SCRIPTS: Final = scripts("pip_fetch", "index_answers", "poetry_offline", "poetry_fetch")
 _POETRY: Final = (_PYTHON, "-I", "-c", LOADER, json.dumps(_SCRIPTS))
-#: A keyring is somebody's program, and has nothing for us.
-_FETCH: Final = ("/usr/bin/env", "POETRY_KEYRING_ENABLED=false")
-
-[(_, _OFFLINE)] = scripts("poetry_offline")
 _CACHE: Final = CACHE_ENV["POETRY_CACHE_DIR"]
+#: Not in that folder: files come and go here in the fetch of another run, while `cp` reads it.
+_ANSWERS: Final = f"{CACHE_MOUNT}/poetry-index"
+#: A keyring is somebody's program, and has nothing for us.
+_FETCH: Final = ("/usr/bin/env", "POETRY_KEYRING_ENABLED=false", f"MPILOT_CACHE={_ANSWERS}")
+
+_OFFLINE: Final = program("index_answers", "poetry_offline")
 #: Another environment than `.venv` would be in the throwaway copy.
 _BEFORE: Final = (
     "{ mpilot_poetry=$(mktemp -d) && trap 'rm -rf \"$mpilot_poetry\"' EXIT && "
     f'cp -rs {_CACHE} "$mpilot_poetry/cache" && '
     f'printf %s {shlex.quote(_OFFLINE)} > "$mpilot_poetry/poetry" && '
-    'export POETRY_CACHE_DIR="$mpilot_poetry/cache" POETRY_VIRTUALENVS_IN_PROJECT=true; } || '
+    'export POETRY_CACHE_DIR="$mpilot_poetry/cache" POETRY_VIRTUALENVS_IN_PROJECT=true '
+    f"MPILOT_CACHE={_ANSWERS}; }} || "
     '{ echo "[mpilot] the package cache cannot be copied" >&2; exit 1; }; '
     f'poetry() {{ {_PYTHON} -I "$mpilot_poetry/poetry" "$@"; }}; '
 )
@@ -68,12 +86,8 @@ _IGNORED: Final = frozenset(
 #: Settings of Poetry given in front of the command that say where, not what.
 _WHERE: Final = re.compile(r"POETRY_VIRTUALENVS_(?:IN_PROJECT|CREATE)=\w+")
 
-_PROJECT: Final = (
-    *("name", "version", "description", "requires-python", "dependencies"),
-    *("optional-dependencies", "dynamic"),
-)
 #: `[tool.poetry]`. The rest is about building the project, and `build` names a script of it.
-_SETTINGS: Final = (
+POETRY_SETTINGS: Final = (
     *("name", "version", "description", "authors", "package-mode", "requires-poetry"),
     *("requires-plugins", "dependencies", "dev-dependencies", "group", "extras", "source"),
 )
@@ -99,7 +113,7 @@ def plan_poetry_fetch(
     for folder, table in settings.items():
         files[posixpath.join(folder, "pyproject.toml")] = toml_blob(table, notes)
         if folder in projects:
-            info = projects[folder].pkg_info() + _requires_python(table)
+            info = projects[folder].pkg_info() + requires_python_line(table)
             files[posixpath.join(folder, "PKG-INFO")] = FileBlob(mode="100644", data=info)
     installer = table_in(read_or_note(tree, "poetry.toml", notes), "installer")
     installer = {name: installer[name] for name in _INSTALLER if name in installer}
@@ -203,12 +217,12 @@ def _projects(
             _build_script(build, folder, scripted, notes)
         todo += [
             posixpath.normpath(posixpath.join(folder, each["path"], each.get("subdirectory", "")))
-            for _, each in _dependencies(settings[folder])
+            for _, each in poetry_dependencies(settings[folder])
             if isinstance(each.get("path"), str) and isinstance(each.get("subdirectory", ""), str)
         ]
         notes += [
             f"a package given as `file:` is not copied: {line[:200]}"
-            for line in _requirements(settings[folder])
+            for line in standard_requirements(settings[folder])
             if re.search(r"@\s*file:", line)
         ]
     return settings, projects, scripted
@@ -238,65 +252,27 @@ def _is_poetrys(raw: Mapping[str, Any]) -> bool:
     )
 
 
-def _requires_python(settings: Mapping[str, Any]) -> bytes:
-    """A line for PKG-INFO, if the project says it as it should."""
-    wanted = table_in(settings, "project").get("requires-python")
-    if not isinstance(wanted, str) or not wanted:
-        return b""
-    try:
-        return f"Requires-Python: {SpecifierSet(wanted)}\n".encode()
-    except InvalidSpecifier:
-        return b""
-
-
 def _settings(raw: dict[str, Any]) -> dict[str, Any]:
     build = table_in(raw, "build-system")
     project = table_in(raw, "project")
     poetry = table_in(raw, "tool", "poetry")
     result = {
         "build-system": {k: build[k] for k in ("requires", "build-backend") if k in build},
-        "project": {k: project[k] for k in _PROJECT if k in project},
+        "project": {k: project[k] for k in PROJECT_SETTINGS if k in project},
         "dependency-groups": table_in(raw, "dependency-groups"),
     }
     result = {name: value for name, value in result.items() if value}
     if isinstance(table_in(raw, "tool").get("poetry"), dict):  # even an empty one
-        result["tool"] = {"poetry": {k: poetry[k] for k in _SETTINGS if k in poetry}}
+        result["tool"] = {"poetry": {k: poetry[k] for k in POETRY_SETTINGS if k in poetry}}
     return result
-
-
-def _dependencies(settings: Mapping[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
-    """What a project depends on in Poetry's own way: a table, or a list of them with markers."""
-    poetry = table_in(settings, "tool", "poetry")
-    groups = table_in(poetry, "group").values()
-    for table in (
-        table_in(poetry, "dependencies"),
-        table_in(poetry, "dev-dependencies"),
-        *(table_in(group, "dependencies") for group in groups),
-    ):
-        for name, value in table.items():
-            for each in value if isinstance(value, list) else [value]:
-                if isinstance(each, dict):
-                    yield name, each
-
-
-def _requirements(settings: Mapping[str, Any]) -> list[str]:
-    """What it depends on in the way of the standards."""
-    project = table_in(settings, "project")
-    lists = [
-        project.get("dependencies"),
-        *table_in(project, "optional-dependencies").values(),
-        *table_in(settings, "dependency-groups").values(),
-    ]
-    lines = [line for each in lists if isinstance(each, list) for line in each]
-    return [line for line in lines if isinstance(line, str)]
 
 
 def _from_git(
     tree: TreeReader, settings: Mapping[str, dict[str, Any]], projects: dict[str, Project]
 ) -> Iterator[str]:
     for table in settings.values():
-        yield from (name for name, each in _dependencies(table) if "git" in each)
-        yield from from_git(_requirements(table), {})
+        yield from (name for name, each in poetry_dependencies(table) if "git" in each)
+        yield from from_git(standard_requirements(table), {})
     yield from from_git([], projects)
     # What they depend on in turn. One table of the lockfile is one package.
     for block in (tree.read_text(LOCK) or "").split("[[package]]")[1:]:

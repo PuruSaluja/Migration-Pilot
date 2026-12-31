@@ -1,7 +1,7 @@
 """What a package manager's fetch needs (SPEC §9.3): one `FetchPlan` per manager, made from a
 commit of the mirror. `install.py` carries it out; `fetch_node.py` makes the plans for npm,
-pnpm and yarn, `fetch_python.py` those for pip, `fetch_uv.py` those for uv and `fetch_poetry.py`
-those for Poetry."""
+pnpm and yarn, `fetch_python.py` those for pip, `fetch_uv.py` those for uv, `fetch_poetry.py`
+those for Poetry and `fetch_pdm.py` those for PDM."""
 
 from __future__ import annotations
 
@@ -36,6 +36,17 @@ def scripts(*names: str) -> list[tuple[str, str]]:
         (f"mpilot.verify.{name}", (folder / f"{name}.py").read_text(encoding="utf-8"))
         for name in names
     ]
+
+
+def program(*names: str) -> str:
+    """The same `scripts` as one Python file, which passes its arguments on to the last one."""
+    return (
+        "import sys, types\n"
+        f"for name, text in {scripts(*names)!r}:\n"
+        "    module = sys.modules[name] = types.ModuleType(name)\n"
+        '    exec(compile(text, name, "exec"), module.__dict__)\n'
+        "sys.exit(module.main())\n"
+    )
 
 
 @dataclass(frozen=True)

@@ -174,11 +174,11 @@ def test_plain_poetry_does_run_them(
 ) -> None:
     """The control for the test above: the same fetch with Poetry as it is. If the kernel refuses
     programs, that alone is enough for builds, which are programs."""
-    [pip, offline, (name, poetry)] = _SCRIPTS
+    [pip, answers, offline, (name, poetry)] = _SCRIPTS
     replace, refuse = "    replace_what_runs_code(env)\n", "    refuse_programs()\n"
     assert poetry.count(replace) == poetry.count(refuse) == 1
     poetry = poetry.replace(replace, "").replace(refuse, refuse if kernel else "")
-    serving(monkeypatch, json.dumps([pip, offline, (name, poetry)]))
+    serving(monkeypatch, json.dumps([pip, answers, offline, (name, poetry)]))
     tree = BlobTree("0" * 40, blobs(REPO))
     HostWorkspace(workspace).replace_tree(tree.files)
     env = detect_env(tree, image_ref=lambda tag: f"{tag}@sha256:{'0' * 64}")
