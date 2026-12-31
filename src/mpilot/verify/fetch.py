@@ -1,7 +1,7 @@
 """What a package manager's fetch needs (SPEC §9.3): one `FetchPlan` per manager, made from a
 commit of the mirror. `install.py` carries it out; `fetch_node.py` makes the plans for npm,
-pnpm and yarn, `fetch_python.py` those for pip, `fetch_uv.py` those for uv, `fetch_poetry.py`
-those for Poetry and `fetch_pdm.py` those for PDM."""
+pnpm and yarn 1, `fetch_yarn.py` those for yarn 2 to 4, `fetch_python.py` those for pip,
+`fetch_uv.py` those for uv, `fetch_poetry.py` those for Poetry and `fetch_pdm.py` those for PDM."""
 
 from __future__ import annotations
 

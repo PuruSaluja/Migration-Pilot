@@ -197,6 +197,8 @@ def test_the_lock_records_what_the_images_were_built_from(lock: DigestsLock) -> 
         assert entry.tools["tree-sitter"].startswith("tree-sitter 0.25.10")
         if key.startswith("node:"):
             assert entry.tools["pnpm"] == "10.34.9"
+            yarns = [entry.tools[f"yarn-{major}"] for major in (2, 3, 4)]
+            assert yarns == ["2.4.2", "3.8.7", "4.19.0"]
         else:
             assert "2.2.1" in entry.tools["poetry"]
             assert "2.26.9" in entry.tools["pdm"]

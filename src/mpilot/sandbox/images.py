@@ -94,6 +94,7 @@ ECOSYSTEMS: Final[tuple[Ecosystem, ...]] = (
             ("npm", "npm --version"),
             ("pnpm", "pnpm --version"),
             ("yarn", "yarn --version"),
+            *((f"yarn-{v}", f"node /opt/yarn-berry/{v}.js --version") for v in (2, 3, 4)),
             *_COMMON_TOOLS,
         ),
     ),

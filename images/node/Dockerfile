@@ -24,10 +24,17 @@ ARG TREE_SITTER_SHA256_AMD64=8283ddba69253c698f6e987ba0e2f9285e079c8db4d36ebe139
 ARG TREE_SITTER_SHA256_ARM64=07fbff8ae0eeb0d3e496e14fc1a30dcc730cc2c97d70e601e5357f2e51958af5
 
 # Package managers (P2-07): npm and yarn classic ship with the base image; pnpm is installed
-# here at a pinned version so a work container with no network can still run it. Yarn berry
-# comes from the repo itself (.yarn/releases via .yarnrc.yml). pnpm must not try to download
+# here at a pinned version so a work container with no network can still run it. A repo's own
+# yarn berry (.yarn/releases via .yarnrc.yml) installs in the work container; the ones here, the
+# last of each major version on npm, are for the fetch (P2-22g), which runs nothing of the repo. pnpm must not try to download
 # a different version named by a repo's `packageManager` field, which would fail offline.
 ARG PNPM_VERSION=10.34.9
+ARG YARN2_VERSION=2.4.2
+ARG YARN2_SHA256=7790fe7edbdbc694fce37930914b3450d9454baf2934a906868ef2be7f3cb801
+ARG YARN3_VERSION=3.8.7
+ARG YARN3_SHA256=fc06b5df6ee5f43580f7b786cf4bdfcd6de4108827ba7cf85776608b3ab34207
+ARG YARN4_VERSION=4.19.0
+ARG YARN4_SHA256=96a5c3ec72472c44e16042caded154ad4c5cf267ab42ed337a9aa1f501a4f735
 ENV npm_config_manage_package_manager_versions=false
 
 # The sandbox user's uid must equal the host user's uid (§9.3); the driver also passes
@@ -49,6 +56,16 @@ RUN set -eux; \
     gunzip -c /tmp/tree-sitter.gz > /usr/local/bin/tree-sitter; \
     chmod 0755 /usr/local/bin/tree-sitter; \
     rm -f /tmp/tree-sitter.gz; \
+    mkdir /opt/yarn-berry; \
+    for yarn in "2 ${YARN2_VERSION} ${YARN2_SHA256}" "3 ${YARN3_VERSION} ${YARN3_SHA256}" \
+            "4 ${YARN4_VERSION} ${YARN4_SHA256}"; do \
+        set -- $yarn; \
+        curl -fsSL --retry 3 -o /tmp/yarn.tgz \
+            "https://registry.npmjs.org/@yarnpkg/cli-dist/-/cli-dist-$2.tgz"; \
+        echo "$3  /tmp/yarn.tgz" | sha256sum -c -; \
+        tar -xzOf /tmp/yarn.tgz package/bin/yarn.js > "/opt/yarn-berry/$1.js"; \
+        rm -f /tmp/yarn.tgz; \
+    done; \
     apt-get purge -y --auto-remove curl; \
     rm -rf /var/lib/apt/lists/*; \
     npm install --global --no-audit --no-fund "pnpm@${PNPM_VERSION}"; \

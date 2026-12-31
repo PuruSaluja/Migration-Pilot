@@ -413,7 +413,9 @@ TOOL_FILES = {"package.json": json.dumps(TOOL_MANIFEST).encode(), "cli.js": b"#!
 TOOL_URL = f"{URL}/tool/-/tool-1.0.0.tgz"
 
 
-def served(more: Mapping[str, Mapping[str, bytes]] | None = None) -> tuple[str, dict[str, str]]:
+def served(
+    more: Mapping[str, Mapping[str, bytes]] | None = None, url: str = URL
+) -> tuple[str, dict[str, str]]:
     """What `REGISTRY` answers with (`tool` and the packages in `more`), and their hashes."""
     answers = {}
     hashes = {}
@@ -422,12 +424,13 @@ def served(more: Mapping[str, Mapping[str, bytes]] | None = None) -> tuple[str, 
         path = f"/{name}/-/{name}-1.0.0.tgz"
         hashes[name] = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
         dist = {
-            "tarball": URL + path,
+            "tarball": url + path,
             "integrity": hashes[name],
             "shasum": hashlib.sha1(data, usedforsecurity=False).hexdigest(),
         }
         version = {**json.loads(files["package.json"]), "dist": dist}
         about = {"name": name, "dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": version}}
+        about["time"] = {"1.0.0": "2020-01-01T00:00:00.000Z"}  # yarn 4 waits a day
         answers[f"/{name}"] = ("application/json", json.dumps(about).encode())
         answers[path] = ("application/octet-stream", data)
     encoded = {

@@ -24,7 +24,7 @@ install from it, without a network (`before`):
 - yarn copies local folders into its cache: it gets a folder of links to the cached packages.
   It is gone after the install, so Plug'n'Play, which runs packages from the cache, is refused.
 
-Yarn berry is the repository's own copy of yarn (`yarnPath`), so it has no fetch yet (P2-22g).
+Yarn berry is the repository's own copy of yarn (`yarnPath`): see `fetch_yarn.py`.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ NPM_HOSTS: Final = frozenset({"registry.npmjs.org", "registry.yarnpkg.com"})
 
 #: Runs before the package manager loads any of its modules. A program that may not start looks
 #: like one that is not installed: pnpm looks for `ps` when it fails, and tries for ever if that
-#: throws. pnpm may also set the exit code and then wait for nothing: the timer ends it.
+#: throws.
 _GUARD: Final = """
 const programs = require('node:child_process');
 const Module = require('node:module');
@@ -73,9 +73,10 @@ Module._load = (request, parent, isMain) => {
   return refuse(path);
 };
 process.env.YARN_IGNORE_PATH = '1';
-setInterval(() => process.exitCode && process.exit(), 5000).unref();
 """
 _START: Final = "require(process.argv[1]);\n"
+#: pnpm may set the exit code and then wait for nothing. (Yarn 4 sets one when it starts.)
+_END: Final = "setInterval(() => process.exitCode && process.exit(), 5000).unref();\n"
 _PLUGINS: Final = f"{CACHE_MOUNT}/pnpm-config"
 _PLUGINS_KEY: Final = "@PLUGINS@"  # in `_KEEP_PLUGINS`, for `_pnpm` to fill in
 #: Another run may have kept, or be reading, the same ones: what is there is never changed.
@@ -97,12 +98,17 @@ process.on('exit', (code) => {{
 }});
 """
 _NODE: Final = ("/usr/local/bin/node", "-e")
-_NPM: Final = (*_NODE, _GUARD + _START, "--", "/usr/local/lib/node_modules/npm/bin/npm-cli.js")
+_NPM: Final = (
+    *_NODE,
+    _GUARD + _END + _START,
+    "--",
+    "/usr/local/lib/node_modules/npm/bin/npm-cli.js",
+)
 _PNPM: Final = (
-    *(*_NODE, _GUARD + _KEEP_PLUGINS + _START, "--"),
+    *(*_NODE, _GUARD + _END + _KEEP_PLUGINS + _START, "--"),
     "/usr/local/lib/node_modules/pnpm/bin/pnpm.cjs",
 )
-_YARN: Final = (*_NODE, _GUARD + _START, "--", "/opt/yarn-v1.22.22/bin/yarn.js")
+_YARN: Final = (*_NODE, _GUARD + _END + _START, "--", "/opt/yarn-v1.22.22/bin/yarn.js")
 
 _NPM_FLAGS: Final = (
     "--ignore-scripts",
@@ -263,7 +269,7 @@ _DEPENDENCIES: Final = ("dependencies", "devDependencies", "optionalDependencies
 def plan_node_fetch(
     detection: EnvDetection, tree: TreeReader, cmd: str, update_lock: bool
 ) -> FetchPlan | None:
-    """The fetch for the install command `cmd`; None for a package manager that has none yet."""
+    """The fetch for the install command `cmd`; None for another package manager."""
     manager = detection.profile.package_manager
     if manager == "npm":
         return _npm(tree, cmd, update_lock)

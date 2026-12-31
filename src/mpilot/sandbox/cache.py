@@ -12,17 +12,16 @@ work container does can reach the cache. The package managers are pointed at `/c
 `CACHE_ENV` (set at container level by the driver; not part of the per-command environment, so a
 command cannot move them).
 
-What the cache is trusted for. An install container runs package install scripts and writes
-the cache, so a later run that reads a run cache reads what that script left (not with npm, pnpm,
-yarn classic, pip, uv, Poetry and PDM, where no script runs in the fetch: `verify/install.py`). The
-package managers check content hashes when they read (npm's cacache, the pnpm store), and so do we
-for pip's files (`pip-files`) and the index's answers for Poetry and PDM (`mpilot-answers`), but
-yarn's cache, the packages uv has unpacked, pnpm's unpacked plugins (`pnpm-config`), what Poetry
-itself remembers of a package's metadata and PDM's own HTTP cache (`http`) are not checked.
-pip's HTTP cache is not either, and older pips load it with `pickle`: the fetch of pip does not use
-it. That is why final verification
-never uses a run cache (§9.3, §9.5): it uses `CacheMode.FRESH`, or later (P3-13) `HASH_VERIFIED`,
-which this module does not implement.
+What the cache is trusted for. A script that ran in an install container could write to the cache,
+and a later run would read what it left. With all we install with (npm, pnpm, yarn, pip, uv, Poetry
+and PDM) none runs there: `verify/install.py`. The package managers check content hashes when they
+read (npm's cacache, the pnpm store), and so do we for pip's files (`pip-files`) and the index's
+answers for Poetry, PDM and yarn 2 to 4 (`mpilot-answers`), but the cache of yarn 1, the packages
+uv has unpacked, pnpm's unpacked plugins (`pnpm-config`), what Poetry itself remembers of a
+package's metadata and PDM's own HTTP cache (`http`) are not checked. pip's HTTP cache is not
+either, and older pips load it with `pickle`: the fetch of pip does not use it. That is why final
+verification never uses a run cache (§9.3, §9.5): it uses `CacheMode.FRESH`, or later (P3-13)
+`HASH_VERIFIED`, which this module does not implement.
 
 The host never opens files in a cache except through the contained walker (`HostWorkspace` over
 the cache directory, metadata only), the same rule as for workspaces (§9.5).

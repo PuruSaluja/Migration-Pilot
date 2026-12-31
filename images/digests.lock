@@ -5,7 +5,7 @@
       "build_args": {
         "NODE_MAJOR": "18"
       },
-      "dockerfile_sha256": "2afd5dfaff79256dfc2efef97db231ad543d893e6cca27bf6871b352f35f79a1",
+      "dockerfile_sha256": "9c4059ab8213ef87a91653b445edd8a96f18d6f21fe599afe076eb88ae8b6d9b",
       "sources_sha256": {},
       "tag": "mpilot/node:18",
       "tools": {
@@ -17,7 +17,10 @@
         "pnpm": "10.34.9",
         "ripgrep": "ripgrep 13.0.0",
         "tree-sitter": "tree-sitter 0.25.10 (da6fe9beb4f7f67beb75914ca8e0d48ae48d6406)",
-        "yarn": "1.22.22"
+        "yarn": "1.22.22",
+        "yarn-2": "2.4.2",
+        "yarn-3": "3.8.7",
+        "yarn-4": "4.19.0"
       }
     },
     "node:20": {
@@ -25,7 +28,7 @@
       "build_args": {
         "NODE_MAJOR": "20"
       },
-      "dockerfile_sha256": "2afd5dfaff79256dfc2efef97db231ad543d893e6cca27bf6871b352f35f79a1",
+      "dockerfile_sha256": "9c4059ab8213ef87a91653b445edd8a96f18d6f21fe599afe076eb88ae8b6d9b",
       "sources_sha256": {},
       "tag": "mpilot/node:20",
       "tools": {
@@ -37,7 +40,10 @@
         "pnpm": "10.34.9",
         "ripgrep": "ripgrep 13.0.0",
         "tree-sitter": "tree-sitter 0.25.10 (da6fe9beb4f7f67beb75914ca8e0d48ae48d6406)",
-        "yarn": "1.22.22"
+        "yarn": "1.22.22",
+        "yarn-2": "2.4.2",
+        "yarn-3": "3.8.7",
+        "yarn-4": "4.19.0"
       }
     },
     "node:22": {
@@ -45,7 +51,7 @@
       "build_args": {
         "NODE_MAJOR": "22"
       },
-      "dockerfile_sha256": "2afd5dfaff79256dfc2efef97db231ad543d893e6cca27bf6871b352f35f79a1",
+      "dockerfile_sha256": "9c4059ab8213ef87a91653b445edd8a96f18d6f21fe599afe076eb88ae8b6d9b",
       "sources_sha256": {},
       "tag": "mpilot/node:22",
       "tools": {
@@ -57,7 +63,10 @@
         "pnpm": "10.34.9",
         "ripgrep": "ripgrep 13.0.0",
         "tree-sitter": "tree-sitter 0.25.10 (da6fe9beb4f7f67beb75914ca8e0d48ae48d6406)",
-        "yarn": "1.22.22"
+        "yarn": "1.22.22",
+        "yarn-2": "2.4.2",
+        "yarn-3": "3.8.7",
+        "yarn-4": "4.19.0"
       }
     },
     "proxy:1": {

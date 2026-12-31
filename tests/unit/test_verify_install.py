@@ -333,18 +333,24 @@ PNPM_LOCK = b"lockfileVersion: '9.0'\n"
 YARN_LOCK = b"# yarn lockfile v1\n"
 
 
-@pytest.mark.parametrize(
-    "files",
-    [
-        {"package.json": MANIFEST, "yarn.lock": YARN_LOCK, ".yarnrc.yml": b"yarnPath: ./x.cjs\n"},
-    ],
-    ids=["yarn berry"],
-)
-def test_other_package_managers_still_install_as_before(files: Mapping[str, bytes]) -> None:
+def test_yarn_berry_installs_without_the_network() -> None:
+    settings = b"yarnPath: .yarn/releases/yarn-3.8.7.cjs\n"
+    files = {"package.json": MANIFEST, "yarn.lock": b"", ".yarnrc.yml": settings}
     _, box, _ = installed(files)
-    assert box.fetches == []
-    [(_, network)] = box.execs
-    assert network is NetworkMode.REGISTRY
+    [(argv, _, hosts)] = box.fetches
+    assert "/opt/yarn-berry/3.js" in argv
+    assert hosts == NPM_HOSTS
+    [((_, _, command), network)] = box.execs
+    assert command.endswith("; yarn install --immutable")
+    assert network is NetworkMode.NONE
+
+
+def test_without_a_fetch_nothing_is_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mpilot.verify.install.plan_node_fetch", lambda *_: None)
+    box = FakeSandbox(result=result())
+    with pytest.raises(ValueError, match="no fetch for npm"):
+        installed({"package.json": MANIFEST}, box)
+    assert (box.execs, box.fetches) == ([], [])
 
 
 @pytest.mark.parametrize("name", ["uv.lock", "poetry.lock", "pdm.lock"])

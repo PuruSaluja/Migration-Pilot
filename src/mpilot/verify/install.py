@@ -5,16 +5,15 @@ and the lockfile instead of the workspace, and reaches only the package registry
 package cache and writes the lockfile. *Install*: the repository's own install command runs in
 the work container, which has no network; scripts run there, from what was fetched.
 
-npm, pnpm and yarn classic (`fetch_node.py`), pip (`fetch_python.py`), uv (`fetch_uv.py`), Poetry
-(`fetch_poetry.py`) and PDM (`fetch_pdm.py`) work like this. Yarn berry still installs with the
-network open (P2-22g).
+npm, pnpm and yarn classic (`fetch_node.py`), yarn berry (`fetch_yarn.py`), pip
+(`fetch_python.py`), uv (`fetch_uv.py`), Poetry (`fetch_poetry.py`) and PDM (`fetch_pdm.py`), so
+all we detect, work like this.
 """
 
 from __future__ import annotations
 
 import asyncio
 
-from mpilot.core.types import NetworkMode
 from mpilot.detect.env import EnvDetection
 from mpilot.policy.gate import TreeReader
 from mpilot.sandbox.base import ExecResult, Sandbox, Workspace
@@ -24,6 +23,7 @@ from mpilot.verify.fetch_pdm import plan_pdm_fetch
 from mpilot.verify.fetch_poetry import plan_poetry_fetch
 from mpilot.verify.fetch_python import plan_python_fetch
 from mpilot.verify.fetch_uv import plan_uv_fetch
+from mpilot.verify.fetch_yarn import plan_yarn_fetch
 from mpilot.verify.sandbox_io import STAGE_TIMEOUT_S, UnreadableError, put, sh
 
 _MARK = "[mpilot] "
@@ -46,7 +46,8 @@ async def install(
     cmd = detection.install_unfrozen_cmd.value if update_lock else detection.profile.install_cmd
     plan = await asyncio.to_thread(_plan, detection, tree, cmd, update_lock)
     if plan is None:
-        return await sh(sb, cmd, network=NetworkMode.REGISTRY)
+        # Never the command with the network open: it runs code of the repository.
+        raise ValueError(f"no fetch for {detection.profile.package_manager}")
     got = await sb.fetch(
         plan.argv, files=plan.files, hosts=plan.hosts, take=plan.take, timeout_s=STAGE_TIMEOUT_S
     )
@@ -72,6 +73,7 @@ def _plan(
 ) -> FetchPlan | None:
     return (
         plan_node_fetch(detection, tree, cmd, update_lock)
+        or plan_yarn_fetch(detection, tree, cmd, update_lock)
         or plan_python_fetch(detection, tree, cmd)
         or plan_uv_fetch(detection, tree, cmd, update_lock)
         or plan_poetry_fetch(detection, tree, cmd, update_lock)

@@ -4,12 +4,23 @@
 Phase 3: Deterministic path (B0, B1) (Phase 2 gate passed 2026-12-27)
 
 ## Next task
-[OPUS] P2-22g: the fetch without other people's code, for yarn berry (see its row). P2-22e follows; both are due before P3-07. P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o and P2-22f can run any time.
+[OPUS] P2-22e: a package that downloads something in its install script is named, and the owner can allow it by name (see its row); due before P3-07. P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o and P2-22f can run any time.
 
 ## In progress
 (none)
 
 ## Done
+- P2-22g (2026-12-30): the fetch for yarn berry (SPEC §9.3, NFR-6), the last package manager without one. New `verify/fetch_yarn.py` (the plan) and `verify/yarn_answers.js` (runs in containers); the Node images have yarn 2.4.2, 3.8.7 and 4.19.0 in `/opt/yarn-berry`, pinned by hash (`images/digests.lock` renewed); SPEC §9.3 + §20 row, docs/architecture.md. Ran on Opus 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
+  - The row asked to check first whether the cache and lockfile of a yarn of ours fit the repository's: they do not (cache keys `7`, `8` and `10c0`). So the fetch keeps what the registry answered, and the repository's own yarn makes its cache and lockfile from that, offline.
+  - Across major versions that is not enough either: yarn 2 and 3 also download optional packages for other systems. Hence one yarn per major version.
+  - `install` never opens the network for a command any more: without a fetch it raises.
+  - Checked by hand through the real proxy and registry with yarn 2.4.2, 3.2.4, 3.8.7, 4.0.2, 4.9.2 and 4.19.0, with `node_modules` and Plug'n'Play: first lockfile, `--immutable`, and a bump.
+  - Found on the way: the timer in our guard that ends pnpm would have ended every yarn 4 fetch of more than 5 seconds; it is now only in front of npm, pnpm and yarn classic. Yarn 4.15 and later wait a day before they use a new release, so for an older yarn 4 ours is told not to.
+  - Limits: yarn 3.0 and 3.1 want the packages for all systems, so a project with such optional packages fails and names one; a package that a program makes (`exec:`) fails in the fetch; an install command that sets `NODE_OPTIONS` itself loses the answers.
+  - spec-reviewer ran before the commit and asked for changes: it found no way to run code in the fetch, but yarn's limit of 60 seconds without an answer counted for a whole download, and a stalled one was never given up; and SPEC said more about worker threads and yarn's cache folder than is true. All fixed, with tests, and its five suggestions too; it then approved.
+  - Checks: ruff, format, mypy --strict (114 files) clean; full suite 242 + 97 + 6,653 passed, 12 skipped. Of the mutations tried on the new code two are not caught, because another protection covers the same case: `YARN_IGNORE_PATH` in a real fetch (the guard refuses that program anyway; a unit test now looks for it) and the check for a download that broke off (Node reports it first).
+  - For the owner to decide: many yarn 4 repositories have no `yarnPath` and let corepack download yarn. There is no such yarn in the sandbox, for the install or for the tests (this was so before); the failing install says so. It needs a task of its own.
+  - For P3-08: a repository that commits its `.yarn/cache` needs the new files in the commit after a bump, and one that has it there and neither commits nor ignores it must not get them.
 - P2-22i (2026-12-30): the fetch for PDM (SPEC §9.3, NFR-6). New `verify/fetch_pdm.py` (the plan), `verify/pdm_fetch.py` and `verify/pdm_offline.py` (run in containers) and `verify/index_answers.py` (the kept answers of the index, taken out of `poetry_offline.py`; PDM and Poetry share it, and it now works on streams, since a package can be larger than the memory); SPEC §9.3 + §20 row, docs/architecture.md. Ran on Opus 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
   - As for Poetry: PDM itself resolves and downloads, in a process in which the kernel refuses every other program, with those of its functions replaced that would build a source package, load a plugin or run one of the project's `[tool.pdm.scripts]`. The install runs offline with the answers the fetch kept, packages included.
   - `test_fetch_pdm_docker.py`, Python 3.9 and 3.13, with hostile packages, a plugin, scripts and an index that forbids caching: nothing runs in the fetch, all of it runs in the install; with the protections taken out they do run (the control).
