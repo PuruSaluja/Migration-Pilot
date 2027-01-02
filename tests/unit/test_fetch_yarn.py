@@ -13,7 +13,7 @@ from mpilot.models.artifacts import FileBlob
 from mpilot.testing.infra_doubles import BlobTree
 from mpilot.verify.fetch import FetchPlan
 from mpilot.verify.fetch_node import _GUARD, NPM_HOSTS, plan_node_fetch
-from mpilot.verify.fetch_yarn import _ANSWERS, _BEFORE, plan_yarn_fetch
+from mpilot.verify.fetch_yarn import _ANSWERS, _BEFORE, _PINNED, plan_yarn_fetch
 
 RELEASE = "yarnPath: .yarn/releases/yarn-4.18.0.cjs\n"
 
@@ -210,11 +210,85 @@ def test_the_install_command(cmd: str, options: list[str] | None) -> None:
     assert ("fetched for `yarn install`" in " ".join(plan.notes)) == (options is None)
 
 
-def test_a_repository_without_its_own_yarn_is_told_so() -> None:
-    field = '{"packageManager": "yarn@4.5.0"}'
-    notes = planned({"package.json": field, ".yarnrc.yml": "nodeLinker: pnp"}).notes
-    assert len(notes) == 1
-    assert "corepack" in notes[0]
+LOCK = "#\n\n__metadata:\n  version: %d\n  cacheKey: 8\n"
+
+
+@pytest.mark.parametrize(
+    ("field", "lock", "name", "version", "note"),
+    [
+        ("yarn@4.5.0", 8, "4.5.0", "4.5.0", None),
+        ("yarn@3.2.4+sha224.ab/c=", 6, "3.2.4", "3.2.4", None),
+        ("yarn@4.0.0-rc.48", 8, "4.0.0-rc.48", "4.0.0-rc.48", None),
+        ("yarn@2.4.3", 4, "2.4.3", "2.4.2", "yarn 2.4.3 is not one we know: 2.4.2 was used"),
+        ("yarn@2.0.0", 4, "2.0.0", "2.4.1", "yarn 2.0.0 is not one we know: 2.4.1 was used"),
+        ("yarn@4.5.9", 8, "4.5.9", "4.5.3", "yarn 4.5.9 is not one we know: 4.5.3 was used"),
+        ("yarn@3", 6, "3", "3.8.7", "yarn 3 is not one we know: 3.8.7 was used"),
+        ("yarn@4.5", 8, "4.5", "4.5.3", "yarn 4.5 is not one we know: 4.5.3 was used"),
+        # Nothing that names a version: what wrote the lockfile.
+        *(
+            (field, n, "default", v, f"which yarn it uses: {v} was used")
+            for field in ("", "pnpm@9.0.0", "yarn@../../x", "yarn@^4.1.0")
+            for n, v in ((4, "2.4.2"), (5, "3.1.1"), (6, "3.8.7"), (8, "4.13.0"), (9, "4.14.1"))
+        ),
+    ],
+)
+def test_the_yarn_corepack_would_download_comes_with_the_fetch(
+    field: str, lock: int, name: str, version: str, note: str | None
+) -> None:
+    files: dict[str, str | bytes] = {
+        "package.json": json.dumps({"packageManager": field}),
+        "yarn.lock": LOCK % lock,
+        ".yarnrc.yml": "nodeLinker: pnp",
+    }
+    plan = planned(files)
+    shell, _, code, _, _, _, order, take, *rest = plan.argv
+    assert (shell, code.count("$@")) == ("/bin/sh", 1)
+    wanted = json.loads(take)
+    url = f"https://registry.npmjs.org/@yarnpkg/cli-dist/-/cli-dist-{version}.tgz"
+    assert (wanted["name"], wanted["url"], wanted["integrity"]) == (name, url, _PINNED[version])
+    assert json.loads(order)["urls"] == [url]
+    assert json.loads(order)["folder"] == wanted["folder"]
+    assert {*json.loads(order)["hosts"]} <= plan.hosts == NPM_HOSTS
+    assert rest[0] == "/usr/bin/env"  # and then the same fetch as for any other
+    assert f"/opt/yarn-berry/{version[0]}.js" in rest
+    assert len(plan.always) == (note is not None)
+    assert (note or "") in "".join(plan.always)
+
+
+@pytest.mark.parametrize(
+    ("lock", "version"),
+    [
+        (LOCK % 7, "4.0.0-rc.45"),
+        (LOCK % 8 + '"a@npm:1":\n  checksum: 12ab\n', "4.0.2"),
+        (LOCK % 8 + '"a@npm:1":\n  checksum: 10c0/12ab\n', "4.13.0"),
+        (LOCK % 10, "4.19.0"),
+    ],
+)
+def test_without_a_name_the_lockfile_says_which(lock: str, version: str) -> None:
+    plan = planned({".yarnrc.yml": "", "yarn.lock": lock})
+    assert json.loads(plan.argv[7])["integrity"] == _PINNED[version]
+
+
+def test_yarns_that_will_not_work_are_named() -> None:
+    def notes(field: str) -> tuple[str, ...]:
+        files = {".yarnrc.yml": "", "package.json": json.dumps({"packageManager": field})}
+        return planned({**files}).notes
+
+    assert "yarn 3.0 does not run" in notes("yarn@3.0.2")[0]
+    assert "names yarn 1" in notes("yarn@1.22.19")[0]
+    assert notes("yarn@3.1.0") == ()
+
+
+def test_a_yarn_in_the_repository_is_not_downloaded() -> None:
+    plan = planned({"package.json": '{"packageManager": "yarn@4.5.0"}'})
+    assert plan.argv[0] == "/usr/bin/env"
+    assert plan.always == ()
+
+
+def test_the_list_of_yarns_has_a_hash_for_each() -> None:
+    assert len(_PINNED) >= 95
+    assert all(re.fullmatch(r"[234]\.\d+\.\d+(-rc\.\d+)?", version) for version in _PINNED)
+    assert all(re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", pin) for pin in _PINNED.values())
 
 
 def test_packages_from_git_are_named() -> None:

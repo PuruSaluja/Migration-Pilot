@@ -5,8 +5,10 @@
       "build_args": {
         "NODE_MAJOR": "18"
       },
-      "dockerfile_sha256": "9c4059ab8213ef87a91653b445edd8a96f18d6f21fe599afe076eb88ae8b6d9b",
-      "sources_sha256": {},
+      "dockerfile_sha256": "886e43cd8f6ed2324fe57dc981f75062306dc4efd6a0d6ec258fb91bb5f10ddf",
+      "sources_sha256": {
+        "yarn.js": "50b7b4b0bdf95e4ecae8d6676b3c0dfe196a9f2ef0af4b2b2a68b72f8b26d7d6"
+      },
       "tag": "mpilot/node:18",
       "tools": {
         "dpkg:git": "1:2.39.5-0+deb12u3",
@@ -28,8 +30,10 @@
       "build_args": {
         "NODE_MAJOR": "20"
       },
-      "dockerfile_sha256": "9c4059ab8213ef87a91653b445edd8a96f18d6f21fe599afe076eb88ae8b6d9b",
-      "sources_sha256": {},
+      "dockerfile_sha256": "886e43cd8f6ed2324fe57dc981f75062306dc4efd6a0d6ec258fb91bb5f10ddf",
+      "sources_sha256": {
+        "yarn.js": "50b7b4b0bdf95e4ecae8d6676b3c0dfe196a9f2ef0af4b2b2a68b72f8b26d7d6"
+      },
       "tag": "mpilot/node:20",
       "tools": {
         "dpkg:git": "1:2.39.5-0+deb12u3",
@@ -51,8 +55,10 @@
       "build_args": {
         "NODE_MAJOR": "22"
       },
-      "dockerfile_sha256": "9c4059ab8213ef87a91653b445edd8a96f18d6f21fe599afe076eb88ae8b6d9b",
-      "sources_sha256": {},
+      "dockerfile_sha256": "886e43cd8f6ed2324fe57dc981f75062306dc4efd6a0d6ec258fb91bb5f10ddf",
+      "sources_sha256": {
+        "yarn.js": "50b7b4b0bdf95e4ecae8d6676b3c0dfe196a9f2ef0af4b2b2a68b72f8b26d7d6"
+      },
       "tag": "mpilot/node:22",
       "tools": {
         "dpkg:git": "1:2.39.5-0+deb12u3",

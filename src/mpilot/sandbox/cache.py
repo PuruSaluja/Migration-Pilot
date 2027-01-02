@@ -12,12 +12,13 @@ work container does can reach the cache. The package managers are pointed at `/c
 `CACHE_ENV` (set at container level by the driver; not part of the per-command environment, so a
 command cannot move them).
 
-What the cache is trusted for. A script that ran in an install container could write to the cache,
-and a later run would read what it left. With all we install with (npm, pnpm, yarn, pip, uv, Poetry
-and PDM) none runs there: `verify/install.py`. The package managers check content hashes when they
-read (npm's cacache, the pnpm store), and so do we for pip's files (`pip-files`) and the index's
-answers for Poetry, PDM and yarn 2 to 4 (`mpilot-answers`), but the cache of yarn 1, the packages
-uv has unpacked, pnpm's unpacked plugins (`pnpm-config`), what Poetry itself remembers of a
+What the cache is trusted for. A script that ran in an install container could write to the
+cache, and a later run would read what it left. With all we install with (npm, pnpm, yarn, pip,
+uv, Poetry and PDM) none runs there: `verify/install.py`. The package managers check content
+hashes when they read (npm's cacache, the pnpm store), and so do we for pip's files (`pip-files`)
+and the index's answers for Poetry, PDM and yarn 2 to 4 (`mpilot-answers`), but the cache of yarn
+1, the packages uv has unpacked, the releases of yarn 2 to 4 (`mpilot-releases`, checked when
+they are fetched), pnpm's unpacked plugins (`pnpm-config`), what Poetry itself remembers of a
 package's metadata and PDM's own HTTP cache (`http`) are not checked. pip's HTTP cache is not
 either, and older pips load it with `pickle`: the fetch of pip does not use it. That is why final
 verification never uses a run cache (§9.3, §9.5): it uses `CacheMode.FRESH`, or later (P3-13)

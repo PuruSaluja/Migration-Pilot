@@ -4,12 +4,18 @@
 Phase 3: Deterministic path (B0, B1) (Phase 2 gate passed 2026-12-27)
 
 ## Next task
-[OPUS] P2-22j: repositories that let corepack download yarn (see its row). Due before P3-08 (bump with pnpm and yarn). P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o and P2-22f can run any time.
+[SONNET] P3-08: bump with pnpm and yarn (classic and berry; see its row). P2-15m, j, k, l, h and d are PAUSED until the P6-13 gate; P2-15o and P2-22f can run any time.
 
 ## In progress
 (none)
 
 ## Done
+- P2-22j (2027-01-02): repositories that have corepack download their yarn (SPEC §9.3, §9.4, NFR-6). `verify/fetch_yarn.py`, new `verify/yarn_release.js`, `verify/yarn_releases.json` (95 releases with their hashes), `scripts/update-yarn-releases.py`, and `images/node/yarn.js`, now the `yarn` of the Node images (`images/digests.lock` renewed); `FetchPlan.always`; SPEC §9.3 + §20 row, docs/architecture.md. Ran on Opus 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
+  - Measured first: the last yarn of the same major version, which the images have, cannot stand in. 4.19 refuses lockfiles of 4.0.2, 4.5.3, 4.9.2 and 4.12.0 and writes ones they refuse; 3.8.7 and 3.2.4 refuse each other's. So the very release asked for is fetched.
+  - `test_yarn_release_docker.py`: yarn 2, 3 and 4 install and run later commands offline; a changed package is refused; host and image pick the same yarn. Network-marked, with the real proxy and registry: 2.4.1, 3.1.1, 3.2.4, 4.0.2 and 4.12.0, each with a first lockfile, a frozen install and a bump that keeps the lockfile's version.
+  - Limits: releases npm's `@yarnpkg/cli-dist` does not have (2.0 to 2.4.0, 2.4.3) get the nearest one, and the log says so; `corepack yarn` as a command, and `devEngines.packageManager`, are not supported; the hash in `packageManager` is not compared, ours is; yarn 3.0 itself does not run on our Node versions (3.1 does), and the failing install says so; a workspace package that names another yarn than the root gets an error that names it.
+  - spec-reviewer ran before the commit and approved, with five findings, all fixed with tests: 4.0 lockfiles that name no version got a yarn that refuses them; yarn 1 stood in for a yarn that was missing, and could rewrite the lockfile; host and image disagreed on a few odd settings files; yarn 3.0 and a yarn 1 name in a yarn 2 project failed without a word.
+  - Checks: ruff, format, mypy --strict (116 files) clean; full suite 299 + 97 + 6,792 passed, 1 skipped, with the network tests on.
 - P3-07 (2026-12-31): the version bump with npm (FR-8). New `verify/bump.py` (`bump`, `meets`, `BumpError`) and the PLANNED handler `bump_dependencies`, which ends in `phase_ref(BUMPED)` in the checkpoint; docs/architecture.md; no SPEC change. Ran on Sonnet 5.6 (effort not visible to me; owner to confirm it was high); no escalation.
   - `test_bump_docker.py`, real npm in the sandbox with a stand-in registry: react, react-dom, `@types/react` and a workspace move from 17 to 18 with the lockfile; a target of `18.2` gets 18.2.0; a peer conflict escalates with npm's ERESOLVE.
   - The handler runs once a run reaches PLANNED. Nothing gets a run there yet (BASELINE_OK has no handler); P3-18 wires B0 and B1.

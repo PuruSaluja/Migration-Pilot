@@ -33,8 +33,9 @@ _MARK = "[mpilot] "
 
 
 class InstallResult(ExecResult):
-    #: What mpilot has to say about downloads that are missing, whether the install failed or
-    #: not. Never taken from the output, where every script can write what looks like ours.
+    #: What mpilot has to say whether the install failed or not: downloads that are missing, a
+    #: package manager that is not the version asked for. Never taken from the output, where
+    #: every script can write what looks like ours.
     notes: tuple[str, ...] = ()
 
 
@@ -64,7 +65,7 @@ async def install(
     )
     if got.result.exit_code != 0:
         why = await asyncio.to_thread(_why_not_fetched, plan, got.denied)
-        return _with_notes(got.result, [*why, *plan.notes])
+        return _with_notes(got.result, [*why, *plan.always, *plan.notes])
     try:
         for name, data in got.files.items():
             await put(sb, ws, name, data)
@@ -73,6 +74,7 @@ async def install(
         return _with_notes(failed, [f"the new lockfile cannot be written: {exc}"])
     result, asked = await _run(sb, plan.before, cmd, detection, tree, allow_downloads)
     result = result.model_copy(update={"duration_s": got.result.duration_s + result.duration_s})
+    asked = [*plan.always, *asked]
     result = _with_notes(result, asked).model_copy(update={"notes": tuple(asked)})
     if result.exit_code == 0:
         return result

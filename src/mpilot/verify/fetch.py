@@ -58,6 +58,7 @@ class FetchPlan:
     before: str  # shell code in front of the install command, for the install without network
     from_git: Callable[[], Iterable[str]]  # packages that come straight from a git repository
     notes: tuple[str, ...] = ()  # said when the fetch or the install fails
+    always: tuple[str, ...] = ()  # said whatever comes of it
 
 
 def copy_files(tree: TreeReader, wanted: Callable[[str, str], bool]) -> dict[str, FileBlob]:

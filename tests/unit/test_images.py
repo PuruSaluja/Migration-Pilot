@@ -193,7 +193,9 @@ def test_the_lock_records_what_the_images_were_built_from(lock: DigestsLock) -> 
             }
             assert entry.build_args == {}
             continue
-        assert entry.sources_sha256 == {}
+        starter = {"yarn.js": hashlib.sha256((IMAGES_DIR / "node" / "yarn.js").read_bytes())}
+        wanted = {k: v.hexdigest() for k, v in starter.items()} if key.startswith("node:") else {}
+        assert entry.sources_sha256 == wanted
         assert entry.tools["tree-sitter"].startswith("tree-sitter 0.25.10")
         if key.startswith("node:"):
             assert entry.tools["pnpm"] == "10.34.9"

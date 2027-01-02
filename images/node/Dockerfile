@@ -26,7 +26,9 @@ ARG TREE_SITTER_SHA256_ARM64=07fbff8ae0eeb0d3e496e14fc1a30dcc730cc2c97d70e601e53
 # Package managers (P2-07): npm and yarn classic ship with the base image; pnpm is installed
 # here at a pinned version so a work container with no network can still run it. A repo's own
 # yarn berry (.yarn/releases via .yarnrc.yml) installs in the work container; the ones here, the
-# last of each major version on npm, are for the fetch (P2-22g), which runs nothing of the repo. pnpm must not try to download
+# last of each major version on npm, are for the fetch (P2-22g), which runs nothing of the repo.
+# `yarn` is a script of ours: for a repo that has corepack download its yarn it starts the one the
+# fetch has put into the package cache (P2-22j). pnpm must not try to download
 # a different version named by a repo's `packageManager` field, which would fail offline.
 ARG PNPM_VERSION=10.34.9
 ARG YARN2_VERSION=2.4.2
@@ -78,6 +80,11 @@ RUN set -eux; \
         --home-dir /tmp --shell /bin/bash sandbox; \
     mkdir /workspace; \
     chown "${SANDBOX_UID}:${SANDBOX_GID}" /workspace
+
+# Over the links of the base image, which lead to yarn classic.
+RUN rm /usr/local/bin/yarn /usr/local/bin/yarnpkg
+COPY --chmod=0555 yarn.js /usr/local/bin/yarn
+COPY --chmod=0555 yarn.js /usr/local/bin/yarnpkg
 
 USER sandbox
 WORKDIR /workspace

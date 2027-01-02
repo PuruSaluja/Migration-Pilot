@@ -15,6 +15,13 @@ and 4.9.2. Yarn 3.0 and 3.1 also want the packages for all other systems, which 
 does not get; the install then names one. Yarn 4.15 and later leave out what is less than a day
 old, so ours is told not to for an older one.
 
+Many repositories commit no yarn: corepack downloads the one `packageManager` names. Ours cannot
+stand in for it. Tried: 4.19 refuses the lockfiles of 4.0 to 4.12, and writes lockfiles and
+settings that those refuse; 3.8 refuses that of 3.2. So the fetch also gets that very release from
+npm, checked against the hash in `yarn_releases.json`, and the `yarn` of the image
+(`images/node/yarn.js`) starts it from the cache. If the one asked for is not in our list, the
+nearest one of the same major version takes its place, and is named.
+
 The guard does not reach into worker threads. Yarn 4 is told to start none (`taskPoolMode`), and
 yarn 2 has none. Yarn 3 always unpacks in them; they run a text inside yarn itself that loads only
 what Node has built in and starts nothing. Look at that again when the images get a new yarn 3.
@@ -67,6 +74,28 @@ _ENV: Final = (
     "YARN_HTTP_TIMEOUT=3600000",  # it gets an answer when all of it is there: see `IDLE_MS`
     "YARN_NODE_LINKER=pnp",  # unpacks the least
 )
+#: The yarn of a repository that does not commit one: a file for each name `_asked` gives.
+_RELEASES: Final = f"{_CACHE}/mpilot-releases"
+_PINNED: Final[Mapping[str, str]] = json.loads(
+    (Path(__file__).parent / "yarn_releases.json").read_text(encoding="utf-8")
+)
+_GET: Final = (Path(__file__).parent / "node_get.js").read_text(encoding="utf-8")
+_TAKE_OUT: Final = (Path(__file__).parent / "yarn_release.js").read_text(encoding="utf-8")
+#: Gets that yarn, then goes on with the command after its four arguments.
+_GET_RELEASE: Final = (
+    'node -e "$1" -- "$3" && node -e "$2" -- "$4" && shift 4 && exec "$@"',
+    "get-yarn",
+)
+_MAX_RELEASE_BYTES: Final = 20 * 1024 * 1024
+#: A release that writes each version of the lockfile. (3.0 writes 4 too, but does not run on the
+#: Node of the images.)
+_WITH_LOCK: Final[Mapping[int, str]] = {
+    **{4: "2.4.2", 5: "3.1.1", 6: "3.8.7", 7: "4.0.0-rc.45", 8: "4.13.0", 9: "4.14.1"},
+}
+#: Yarn 4.0 wrote version 8 too, but its checksums have no `10c0/` in front, which later ones add.
+_BEFORE_4_1: Final = "4.0.2"
+_PLAIN_CHECKSUM: Final = re.compile(r"^  checksum: [0-9a-f]+$", re.MULTILINE)
+_NO_NAME: Final = "default"
 _FETCH: Final = ("/usr/bin/env",)
 _YARN: Final = (*_NODE, _GUARD + _ANSWERS + _START, "--")
 
@@ -101,6 +130,8 @@ _IGNORED: Final = frozenset(
 )
 
 _VERSION: Final = re.compile(r"yarn[-@](\d{1,3})\.(\d{1,3})\.\d")
+#: Keep in step with `images/node/yarn.js`.
+_ASKED: Final = re.compile(r"yarn@((\d{1,3})(?:\.[0-9A-Za-z-]{1,40}){0,8})(?:\+|\Z)", re.ASCII)
 _LOCK_VERSION: Final = re.compile(r"^__metadata:\n(?: +\w+: \S+\n)*? +version: (\d{1,3})$", re.M)
 #: Yarn writes the commit it got after the `#`.
 _GIT_IN_LOCK: Final = re.compile(r'^ +resolution: "(@?[^@"\s]+)@[^"\n]*#commit=', re.MULTILINE)
@@ -129,15 +160,15 @@ def plan_yarn_fetch(
         return None
     notes = []
     raw = _read_settings(tree)
-    version = _version(tree, raw)
+    release = _release(tree, raw)
+    version = _numbers(release.version) if release else _version(tree, raw)
     options = _read_command(cmd)
     if options is None:
         notes.append("install_cmd is not a plain yarn install: fetched for `yarn install`")
-    if not isinstance(raw.get("yarnPath"), str):
-        notes.append(
-            "the repository has no yarn of its own (`yarnPath` in .yarnrc.yml): one that corepack "
-            "would download cannot be used yet"
-        )
+    if release is None and "yarnPath" not in raw:
+        notes.append("packageManager names yarn 1, but the rest is for yarn 2 or later")
+    if release and release.version.startswith("3.0."):
+        notes.append("yarn 3.0 does not run on Node 18 and later; 3.1 does")
     settings = _clean_settings(raw, version.major)
     env = [*_ENV]
     if version.major == 4:
@@ -161,6 +192,7 @@ def plan_yarn_fetch(
         before += "export YARN_ENABLE_IMMUTABLE_INSTALLS=false; "
     return FetchPlan(
         argv=(
+            *(_get(release) if release else ()),
             *(*_FETCH, answers, *env, *_YARN),
             *(f"/opt/yarn-berry/{version.major}.js", "install", *asks_more, skip),
         ),
@@ -170,6 +202,7 @@ def plan_yarn_fetch(
         before=before,
         from_git=lambda: _git_packages(tree),
         notes=tuple(notes),
+        always=(release.note,) if release and release.note else (),
     )
 
 
@@ -191,6 +224,76 @@ def _read_settings(tree: TreeReader) -> Mapping[str, Any]:
     except UnusableYamlError:
         return {}  # yarn says what is wrong with it, in the install
     return value if isinstance(value, dict) else {}
+
+
+class _Release(NamedTuple):
+    name: str  # of its file in `_RELEASES`
+    version: str  # one of `_PINNED`
+    note: str | None  # if it is not the one asked for
+
+
+def _asked(tree: TreeReader, settings: Mapping[str, Any]) -> str | None:
+    """The version corepack would download, `_NO_NAME` if nothing says which; None for a
+    repository with a yarn of its own. `images/node/yarn.js` has to come to the same."""
+    if "yarnPath" in settings:
+        return None
+    field = _json(tree, "package.json").get("packageManager")
+    match = _ASKED.match(field) if isinstance(field, str) else None
+    if match is None:
+        return _NO_NAME
+    return match[1] if int(match[2]) >= 2 else None
+
+
+def _release(tree: TreeReader, settings: Mapping[str, Any]) -> _Release | None:
+    """What stands for the yarn corepack would download."""
+    asked = _asked(tree, settings)
+    if asked is None:
+        return None
+    if asked in _PINNED:
+        return _Release(asked, asked, None)
+    if asked == _NO_NAME:
+        text = (tree.read_bytes(LOCK, MAX_FILE_BYTES) or b"").decode(errors="replace")
+        lock = _LOCK_VERSION.search(text[:4096])
+        made_by = int(lock[1]) if lock else 99
+        version = _WITH_LOCK.get(made_by) or _finals()[-1]
+        if made_by == 8 and _PLAIN_CHECKSUM.search(text):
+            version = _BEFORE_4_1
+        note = f"the repository does not say which yarn it uses: {version} was used"
+        return _Release(asked, version, note)
+    version = _nearest(asked)
+    return _Release(asked, version, f"yarn {asked} is not one we know: {version} was used")
+
+
+def _finals() -> list[str]:
+    return sorted((v for v in _PINNED if "-" not in v), key=_order)
+
+
+def _order(version: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", version.partition("-")[0])[:3])
+
+
+def _nearest(asked: str) -> str:
+    """The last release before `asked` in its major version, or the first after it. For one that
+    does not say all of it (`4`, `4.5`), the last that fits."""
+    numbers = _order(asked)
+    same = [v for v in _finals() if _order(v)[0] == numbers[0]] or _finals()
+    before = [v for v in same if _order(v)[: len(numbers)] <= numbers]
+    return before[-1] if before else same[0]
+
+
+def _numbers(version: str) -> _Version:
+    major, minor, *_ = _order(version)
+    return _Version(major, minor)
+
+
+def _get(release: _Release) -> tuple[str, ...]:
+    url = f"https://registry.npmjs.org/@yarnpkg/cli-dist/-/cli-dist-{release.version}.tgz"
+    place = {"folder": _RELEASES, "list": "/tmp/mpilot-yarn.json"}  # noqa: S108
+    limits = {"maxBytes": _MAX_RELEASE_BYTES, "maxTotal": _MAX_RELEASE_BYTES}
+    order = {**place, **limits, "urls": [url], "hosts": ["registry.npmjs.org"]}
+    take = {**place, "url": url, "name": release.name, "integrity": _PINNED[release.version]}
+    texts = (_GET, _TAKE_OUT, json.dumps(order), json.dumps(take))
+    return ("/bin/sh", "-c", *_GET_RELEASE, *texts)
 
 
 def _version(tree: TreeReader, settings: Mapping[str, Any]) -> _Version:
