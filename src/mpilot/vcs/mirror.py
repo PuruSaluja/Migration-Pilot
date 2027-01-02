@@ -85,6 +85,15 @@ OUTPUT_DIRS: Final = frozenset({"dist", "build", "coverage", "htmlcov"})
 _PLAIN_NAMES: Final = OUTPUT_DIRS | {"venv"}
 #: The part of the fixed list that is not whole folders with one name.
 _FIXED_PATTERNS: Final = ("*.egg-info/", "*.py[co]", ".coverage", "*.tsbuildinfo")
+#: What yarn 2 to 4 write beside the packages, by what belongs together. A repository may commit any
+#: of it ("zero-installs"): a group it tracks nothing of is not left in the diff.
+_YARN_FILES: Final = (
+    ("/.yarn/cache/",),
+    ("/.yarn/unplugged/",),
+    ("/.yarn/install-state.gz", "/.yarn/build-state.yml"),
+    ("/.pnp.cjs", "/.pnp.js", "/.pnp.loader.mjs"),
+)
+_YARN_PROJECT: Final = ("yarn.lock", ".yarnrc.yml")
 
 #: Who the commits are by. `.invalid` can never be somebody's address (RFC 2606).
 _NAME: Final = "MigrationPilot"
@@ -130,6 +139,21 @@ def artifact_dirs(tracked: frozenset[str]) -> frozenset[str]:
     """The fixed folder names for `Mirror.artifact_rules`, given the paths of the base commit."""
     source = {part for path in tracked for part in path.split("/")[:-1]}
     return CACHE_DIRS | (_PLAIN_NAMES - source)
+
+
+def _yarn_patterns(tracked: frozenset[str]) -> tuple[str, ...]:
+    if tracked.isdisjoint(_YARN_PROJECT):
+        return ()
+    return tuple(
+        pattern
+        for group in _YARN_FILES
+        if not any(_is_at(path, pattern[1:]) for path in tracked for pattern in group)
+        for pattern in group
+    )
+
+
+def _is_at(path: str, place: str) -> bool:
+    return path.startswith(place) if place.endswith("/") else path == place
 
 
 def ignored_test_files(
@@ -409,7 +433,8 @@ class HostMirror:
 
     def artifact_rules(self, fixed_dirs: frozenset[str]) -> ArtifactRules:
         base = self.tree_reader(self._base_sha)
-        ignore = [("", line) for line in _FIXED_PATTERNS]  # first: the repository may differ
+        fixed = (*_FIXED_PATTERNS, *_yarn_patterns(base.paths()))
+        ignore = [("", line) for line in fixed]  # first: the repository may differ
         size = 0
         for path in sorted(base.paths()):
             folder, _, name = path.rpartition("/")

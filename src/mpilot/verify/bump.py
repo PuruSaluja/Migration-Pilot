@@ -1,12 +1,18 @@
-"""The version bump with npm (SPEC FR-8): edit the manifests, install, check what was resolved.
+"""The version bump with npm, pnpm and yarn (SPEC FR-8): edit the manifests, install, check what
+was resolved.
 
 The ranges in `package.json`, the workspaces' too, are changed in place, so the rest of each
 file stays as it was. Packages that release together with a named one move with it, if the
-repository already has them; nothing is added. `npm ls` then says what was installed.
+repository already has them; nothing is added. A range that stands in a catalog of pnpm or yarn
+is changed there (`catalogs.py`). `npm ls` then says what was installed, or for pnpm and yarn
+`installed.js`: their own commands differ with each version, and say less.
 
-A range keeps its `^` or `~`. If that lets npm pick a version the target does not allow (a
-newer 18.3 for a target of `18.2`), the range becomes the target itself and the install runs
-once more. `--force` and `--legacy-peer-deps` are never added (H8).
+A peer conflict ends an npm install, and one with pnpm if the repository is strict about it.
+Otherwise pnpm and yarn carry on, and so does the bump, with a warning for each.
+
+A range keeps its `^` or `~`. If that lets the package manager pick a version the target does not
+allow (a newer 18.3 for a target of `18.2`), the range becomes the target itself and the install
+runs once more. `--force` and `--legacy-peer-deps` are never added (H8).
 
 Manifests are repository content and so untrusted (H6). Only package names go into a command,
 quoted, after `--`.
@@ -19,7 +25,8 @@ import re
 import shlex
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
-from typing import Any, Final
+from pathlib import Path
+from typing import Any, Final, NamedTuple
 
 from mpilot.core.errors import InputError
 from mpilot.core.types import FailureCategory
@@ -29,13 +36,18 @@ from mpilot.detect.semver import RangeSyntaxError, satisfies
 from mpilot.models.domain import MigrationKind, MigrationSpec
 from mpilot.policy.gate import TreeReader
 from mpilot.sandbox.base import ExecResult, Sandbox, Workspace
+from mpilot.verify import catalogs
 from mpilot.verify.install import install
 from mpilot.verify.sandbox_io import UnreadableError, free_name, put, sh, take
 
 _SECTIONS: Final = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
 _PEER: Final = "peerDependencies"
+_INSTALLED: Final = Path(__file__).with_name("installed.js").read_text(encoding="utf-8")
 _MAX_LS_BYTES: Final = 20 * 1024 * 1024
 _REASON_CHARS: Final = 2000
+_NOTE_CHARS: Final = 300
+#: How each of them says that versions do not go together.
+_CONFLICTS: Final = ("ERESOLVE", "EOVERRIDE", "ERR_PNPM_PEER_DEP_ISSUES")
 
 
 @dataclass(frozen=True)
@@ -72,15 +84,23 @@ class BumpResult:
     warnings: tuple[str, ...]
 
 
-@dataclass(frozen=True)
-class _Edit:
+class _Place(NamedTuple):
+    """A manifest that lists a package."""
+
     manifest: str  # "package.json", "packages/a/package.json"
     owner: str | None  # the workspace's name in `npm ls`; None for the root
-    section: str
+    peer: bool
+
+
+@dataclass(frozen=True)
+class _Edit:
+    file: str  # a manifest, or the file with the catalogs
+    section: str  # "dependencies", or for a catalog "catalog:<name>"
     name: str
     old: str
     new: str
     target: str
+    places: tuple[_Place, ...]  # more than one only for a catalog
     #: A widened peer range: another range of the same manifest says what is installed.
     widened: bool = False
 
@@ -103,8 +123,8 @@ async def bump(
     `InputError` for a request that makes no sense for the repository, `BumpError` for versions
     that do not install together."""
     node = detection.node
-    if node is None or detection.profile.package_manager != "npm":
-        raise ValueError(f"not an npm project: {detection.profile.package_manager}")
+    if node is None:
+        raise ValueError(f"not a Node project: {detection.profile.package_manager}")
     if spec.kind is MigrationKind.DEPRECATION:
         return BumpResult((), ("no version is changed for a deprecation goal",))
     if spec.kind is MigrationKind.REPLACE:
@@ -124,27 +144,31 @@ async def bump(
         if result.exit_code != 0:
             raise _not_installed(result)
         warnings += result.notes
-        listed = await _listed(sb, ws, tree, edits)
+        found = await _found(sb, ws, node, tree, edits)
         wrong = [
-            (e, found)
+            (e, place, version)
             for e in edits
-            if not e.widened and not meets(found := _resolved(listed, e) or "", e.target)
+            if not e.widened
+            for place in e.places
+            if not meets(version := found.versions.get((place.manifest, e.name), ""), e.target)
+            # Not every package manager installs what only a peer range asks for.
+            and not (place.peer and not version and found.has(e.name))
         ]
-        retry = {(e.manifest, e.section, e.name) for e, _ in wrong if e.new != e.target}
+        retry = {(e.file, e.section, e.name) for e, *_ in wrong if e.new != e.target}
         if not wrong or final or not retry:
             break
         edits = [
-            replace(e, new=e.target) if (e.manifest, e.section, e.name) in retry else e
-            for e in edits
+            replace(e, new=e.target) if (e.file, e.section, e.name) in retry else e for e in edits
         ]
     if wrong:
         said = "; ".join(
-            f"{e.name} in {e.manifest} is {found or 'not installed'}, not {e.target}"
-            for e, found in wrong
+            f"{e.name} in {place.manifest} is {version or 'not installed'}, not {e.target}"
+            for e, place, version in wrong
         )
-        raise BumpError(FailureCategory.TRANSITIVE_INCOMPAT, f"the bump did not take: {said}")
-    warnings += _problems(listed, {e.name for e in edits})
-    changes = tuple(f"{e.name} {e.old} -> {e.new} ({e.manifest})" for e in edits if e.new != e.old)
+        held = _held(tree, {e.name for e, *_ in wrong})
+        raise BumpError(FailureCategory.TRANSITIVE_INCOMPAT, f"the bump did not take: {said}{held}")
+    warnings += found.problems
+    changes = tuple(f"{e.name} {e.old} -> {e.new} ({e.file})" for e in edits if e.new != e.old)
     return BumpResult(changes, tuple(dict.fromkeys(warnings)))
 
 
@@ -247,34 +271,87 @@ def _targets(spec: MigrationSpec) -> tuple[dict[str, str], dict[str, str]]:
     return named, family
 
 
+def _catalog_file(node: NodeDetection) -> str | None:
+    if node.package_manager.value == "pnpm":
+        return "pnpm-workspace.yaml"
+    return ".yarnrc.yml" if node.yarn_flavor == "berry" else None
+
+
+def _held(tree: TreeReader, names: set[str]) -> str:
+    """Which of `names` the root manifest holds at a version, whatever the ranges say."""
+    try:
+        data = json.loads(tree.read_text("package.json") or "")
+    except (ValueError, RecursionError):
+        return ""
+    pnpm = data.get("pnpm")
+    tables = {
+        "resolutions": data.get("resolutions"),
+        "overrides": data.get("overrides"),
+        "pnpm.overrides": pnpm.get("overrides") if isinstance(pnpm, dict) else None,
+    }
+    held = [
+        f"{field} in package.json names {key}"
+        for field, table in tables.items()
+        for key in (table if isinstance(table, dict) else ())
+        if any(key in (n, f"**/{n}") or key.startswith(f"{n}@") for n in names)
+    ]
+    return f" ({'; '.join(held)})" if held else ""
+
+
 def _plan(
     node: NodeDetection, tree: TreeReader, spec: MigrationSpec, warnings: list[str]
 ) -> list[_Edit]:
     named, family = _targets(spec)
     edits: list[_Edit] = []
     seen: set[str] = set()
+    file = _catalog_file(node)
+    shared = catalogs.read(tree.read_text(file) or "") if file else {}
+    users: dict[tuple[str, str], list[_Place]] = {}
+
+    def check(name: str, old: str, where: str, *, editable: bool) -> str | None:
+        """What `name` goes to; None if it stays as it is."""
+        target = named.get(name, family.get(name))
+        if target is None:
+            return None
+        seen.add(name)
+        if not editable:
+            why = f"{name} in {where} is {old!r}, not a version range"
+            if name in named:
+                raise InputError(f"{why}: it cannot be bumped")
+            warnings.append(f"{why}: left as it is")
+            return None
+        first = _NUMBERS.search(old)
+        ahead = first and int(first[0].split(".")[0]) > int(_major(target))
+        if name in family and ahead:
+            warnings.append(f"{name} in {where} is already past {target}: left as it is")
+            return None
+        return target
+
     for path, owner, data in _manifests(node, tree):
         declared = list(_declared(data))
         installed = {name for section, name, _ in declared if section != _PEER}
         for section, name, old in declared:
-            target = named.get(name, family.get(name))
+            place = _Place(path, owner, section == _PEER)
+            catalog = catalogs.name_of(old)
+            if catalog is not None and (catalog, name) in shared:
+                users.setdefault((catalog, name), []).append(place)
+                continue
+            target = check(name, old, path, editable=_is_range(old))
             if target is None:
-                continue
-            seen.add(name)
-            if not _is_range(old):
-                why = f"{name} in {path} is {old!r}, not a version range"
-                if name in named:
-                    raise InputError(f"{why}: it cannot be bumped")
-                warnings.append(f"{why}: left as it is")
-                continue
-            first = _NUMBERS.search(old)
-            ahead = first and int(first[0].split(".")[0]) > int(_major(target))
-            if name in family and ahead:
-                warnings.append(f"{name} in {path} is already past {target}: left as it is")
                 continue
             beside = section == _PEER and name in installed
             new = _peer_range_for(old, target) if beside else _range_for(old, target)
-            edits.append(_Edit(path, owner, section, name, old, new, target, beside))
+            edits.append(_Edit(path, section, name, old, new, target, (place,), beside))
+    for (catalog, name), places in users.items():
+        entry = shared[catalog, name]
+        editable = entry.plain and _is_range(entry.value)
+        target = check(name, entry.value, str(file), editable=editable)
+        if target is None:
+            continue
+        new, section = _range_for(entry.value, target), catalogs.PREFIX + catalog
+        edits.append(_Edit(str(file), section, name, entry.value, new, target, tuple(places)))
+        if new != entry.value and any(place.peer for place in places):
+            warnings.append(f"{name} in {file} is a peer range too: it was replaced, not widened")
     missing = [n for n in named if n not in seen]
     if missing:
         raise InputError(f"not a dependency of this repository: {', '.join(missing)}")
@@ -317,11 +394,16 @@ def set_ranges(text: str, ranges: Mapping[tuple[str, str], str]) -> str:
 
 
 async def _write(sb: Sandbox, ws: Workspace, tree: TreeReader, edits: list[_Edit]) -> None:
-    for path in dict.fromkeys(e.manifest for e in edits):
-        ranges = {(e.section, e.name): e.new for e in edits if e.manifest == path}
+    for path in dict.fromkeys(e.file for e in edits):
+        ranges = {(e.section, e.name): e.new for e in edits if e.file == path}
         text = tree.read_text(path) or ""  # it was planned from, so it is there
+        if any(section.startswith(catalogs.PREFIX) for section, _ in ranges):
+            shared = {(s.removeprefix(catalogs.PREFIX), n): new for (s, n), new in ranges.items()}
+            text = catalogs.set_ranges(text, shared)
+        else:
+            text = set_ranges(text, ranges)
         try:
-            await put(sb, ws, path, set_ranges(text, ranges).encode("utf-8"))
+            await put(sb, ws, path, text.encode("utf-8"))
         except UnreadableError as exc:
             raise BumpError(FailureCategory.ENV_INSTALL, f"cannot write {path}: {exc}") from exc
 
@@ -329,41 +411,84 @@ async def _write(sb: Sandbox, ws: Workspace, tree: TreeReader, edits: list[_Edit
 # --- what was installed --------------------------------------------------------------------------
 
 
+class _Found(NamedTuple):
+    versions: Mapping[tuple[str, str], str]  # (manifest, package) -> what it gets
+    problems: list[str]
+
+    def has(self, name: str) -> bool:
+        return any(n == name for _, n in self.versions)
+
+
 def _not_installed(result: ExecResult) -> BumpError:
-    said = result.stderr_tail
-    conflict = "ERESOLVE" in said or "EOVERRIDE" in said
+    # pnpm and yarn berry say what is wrong on stdout.
+    said = "\n".join(text for text in (result.stdout_tail, result.stderr_tail) if text)
+    conflict = any(code in said for code in _CONFLICTS)
     category = FailureCategory.TRANSITIVE_INCOMPAT if conflict else FailureCategory.ENV_INSTALL
     return BumpError(category, f"the new versions do not install:\n{said[-_REASON_CHARS:]}")
 
 
-async def _listed(
-    sb: Sandbox, ws: Workspace, tree: TreeReader, edits: list[_Edit]
-) -> dict[str, Any]:
-    """What `npm ls` says about the packages of `edits`. It fails when anything is amiss, so
-    only its answer counts."""
-    names = " ".join(shlex.quote(n) for n in dict.fromkeys(e.name for e in edits))
+async def _found(
+    sb: Sandbox, ws: Workspace, node: NodeDetection, tree: TreeReader, edits: list[_Edit]
+) -> _Found:
+    """What was installed of the packages of `edits`, where they are listed."""
+    names = list(dict.fromkeys(e.name for e in edits))
+    places = list(dict.fromkeys(place for e in edits for place in e.places))
     out = free_name(".mpilot-ls.json", tree.paths())
-    await sh(sb, f"npm ls --json --all -- {names} > {out}")
+    if node.package_manager.value == "npm":
+        # It fails when anything is amiss, so only its answer counts.
+        listing = " ".join(shlex.quote(n) for n in names)
+        data = await _answer(sb, ws, f"npm ls --json --all -- {listing} > {out}", out, "npm ls")
+        versions = {(p.manifest, n): _resolved(data, p.owner, n) for p in places for n in names}
+        return _Found(_texts(versions), _problems(data, set(names)))
+    folders = {place.manifest: place.manifest.rpartition("/")[0] for place in places}
+    order = {"out": out, "places": list(folders.values()), "names": names}
+    program = "yarn node" if node.yarn_flavor == "berry" else "node"
+    command = f"{program} -e {shlex.quote(_INSTALLED)} {shlex.quote(json.dumps(order))}"
+    data = await _answer(sb, ws, command, out, "the package manager")
+    table = _table(data, "versions")
+    versions = {(m, n): _table(table, f).get(n) for m, f in folders.items() for n in names}
+    conflicts = data.get("conflicts")
+    return _Found(
+        _texts(versions),
+        [
+            f"peer conflict: {text[:_NOTE_CHARS]}"
+            for text in (conflicts if isinstance(conflicts, list) else [])
+            if isinstance(text, str)
+        ],
+    )
+
+
+def _texts(versions: Mapping[tuple[str, str], object]) -> dict[tuple[str, str], str]:
+    return {key: version for key, version in versions.items() if isinstance(version, str)}
+
+
+async def _answer(sb: Sandbox, ws: Workspace, command: str, out: str, who: str) -> dict[str, Any]:
+    """The JSON object `command` writes to `out`."""
+    result = await sh(sb, command)
     try:
         text = await take(sb, ws, out, _MAX_LS_BYTES)
         data = json.loads(text) if text else None
     except (UnreadableError, ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
-        raise BumpError(FailureCategory.ENV_INSTALL, "npm ls could not say what was installed")
+        said = result.stderr_tail[-_REASON_CHARS:]
+        why = f"{who} could not say what was installed"
+        raise BumpError(FailureCategory.ENV_INSTALL, f"{why}:\n{said}" if said else why)
     return data
 
 
-def _child(node: object, name: str) -> dict[str, Any]:
-    deps = node.get("dependencies") if isinstance(node, dict) else None
-    found = deps.get(name) if isinstance(deps, dict) else None
+def _table(value: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    found = value.get(key)
     return found if isinstance(found, dict) else {}
 
 
-def _resolved(listed: Mapping[str, Any], edit: _Edit) -> str | None:
-    found = _child(_child(listed, edit.owner), edit.name) if edit.owner else {}
-    version = (found or _child(listed, edit.name)).get("version")
-    return version if isinstance(version, str) else None
+def _child(node: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+    return _table(_table(node, "dependencies"), name)
+
+
+def _resolved(listed: Mapping[str, Any], owner: str | None, name: str) -> object:
+    found = _child(_child(listed, owner), name) if owner else {}
+    return (found or _child(listed, name)).get("version")
 
 
 def _problems(listed: Mapping[str, Any], names: set[str]) -> list[str]:

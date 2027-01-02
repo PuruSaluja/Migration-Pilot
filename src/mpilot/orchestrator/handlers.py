@@ -116,7 +116,7 @@ async def bump_dependencies(ctx: Ctx) -> StepResult:
     if run.spec is None:
         raise MpilotError(f"run {run.id} has no recorded migration")
     detection = await bench.detect(run.request, env)
-    if detection.node is None or env.package_manager != "npm":
+    if detection.node is None:
         raise MpilotError(f"bumping with {env.package_manager} is not supported yet")
     sandbox, workspace = await bench.sandbox(env)
     ref = phase_ref(RunStatus.BUMPED)

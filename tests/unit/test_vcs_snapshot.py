@@ -685,3 +685,32 @@ def test_a_sha256_repository(tmp_path: Path) -> None:
     run.write("b", "x\n")
     assert run.changed() == {"a": "modified", "b": "added"}
     assert len(run.mirror.build_phase_commits([BUMP])) == 64
+
+
+YARN_MADE = (
+    *(".yarn/cache/a.zip", ".yarn/unplugged/b/x.js", ".yarn/install-state.gz"),
+    *(".pnp.cjs", ".pnp.loader.mjs"),
+)
+
+
+@pytest.mark.parametrize(
+    ("tracked", "added"),
+    [
+        ({"yarn.lock": ""}, set()),
+        ({"yarn.lock": "", ".yarn/cache/old.zip": "x"}, {".yarn/cache/a.zip"}),
+        ({".yarnrc.yml": "", ".pnp.cjs": "x"}, {".pnp.loader.mjs"}),
+        ({"yarn.lock": "", ".gitignore": "!.yarn/cache\n"}, {".yarn/cache/a.zip"}),
+        ({"package-lock.json": ""}, {*YARN_MADE}),
+    ],
+    ids=["nothing of it", "the cache", "Plug'n'Play", "wanted by .gitignore", "no yarn"],
+)
+def test_what_yarn_makes_is_left_out_unless_the_repository_has_it(
+    tmp_path: Path, tracked: dict[str, str], added: set[str]
+) -> None:
+    repo = make_repo(tmp_path / "source")
+    commit(repo, {"app.py": "x", **tracked})
+    run = Run(repo, tmp_path)
+    for path in (*YARN_MADE, ".yarn/releases/yarn-4.cjs", "packages/a/.pnp.cjs"):
+        run.write(path, "made")
+    found = {path for path, kind in run.changed().items() if kind == "added"}
+    assert found == added | {".yarn/releases/yarn-4.cjs", "packages/a/.pnp.cjs"}

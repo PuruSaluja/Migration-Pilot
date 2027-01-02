@@ -1,10 +1,12 @@
-"""P3-07 (FR-8): what the npm bump changes in the manifests and how it judges the result. The
-install and `npm ls` are stand-ins here; `test_bump_docker.py` runs the real ones."""
+"""P3-07, P3-08 (FR-8): what the bump changes in the manifests and how it judges the result. The
+install and the listing of what it gave are stand-ins here; `test_bump_docker.py` and
+`test_bump_pnpm_yarn_docker.py` run the real ones."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -19,6 +21,7 @@ from mpilot.models.domain import Ecosystem, MigrationKind, MigrationSpec, Packag
 from mpilot.sandbox.base import ExecResult
 from mpilot.testing.infra_doubles import BlobTree, FakeSandbox, MemoryWorkspace
 from mpilot.verify import bump as bump_module
+from mpilot.verify import catalogs
 from mpilot.verify.bump import BumpError, BumpResult, bump, meets, set_ranges
 from mpilot.verify.install import InstallResult
 
@@ -49,23 +52,26 @@ def spec(to: str, *names: str, kind: MigrationKind = MigrationKind.BUMP) -> Migr
 
 
 class Npm(FakeSandbox):
-    """`npm ls` writes the next of `answers` where the command says."""
+    """`npm ls`, or our script, writes the next of `answers` where the command says."""
 
     def __init__(self, ws: MemoryWorkspace, answers: Sequence[object]) -> None:
         super().__init__()
         self.ws = ws
         self.answers = list(answers)
+        self.orders: list[dict[str, Any]] = []
 
     async def exec(self, argv: Sequence[str], **kw: Any) -> ExecResult:
         result = await super().exec(argv, **kw)
         command = argv[-1]
-        if command.startswith("npm ls"):
+        if command.startswith(("npm ls", "node -e", "yarn node -e")):
+            out = command.rsplit("> ", 1)[-1]
+            if not command.startswith("npm"):
+                self.orders.append(json.loads(shlex.split(command)[-1]))
+                out = self.orders[-1]["out"]
             answer = self.answers.pop(0)
             if answer is not None:
                 text = answer if isinstance(answer, str) else json.dumps(answer)
-                self.ws.files[command.rsplit("> ", 1)[1]] = FileBlob(
-                    mode="100644", data=text.encode()
-                )
+                self.ws.files[out] = FileBlob(mode="100644", data=text.encode())
         return result
 
 
@@ -77,6 +83,7 @@ class World:
     answers: Sequence[object] = ()
     exit_code: int = 0
     stderr: str = ""
+    stdout: str = ""
     #: The manifests each install got, and the arguments of the last one.
     installs: list[dict[str, str]] = field(default_factory=list)
     asked: dict[str, Any] = field(default_factory=dict)
@@ -104,7 +111,7 @@ class World:
             self.asked = kw
             return InstallResult(
                 exit_code=self.exit_code,
-                stdout_tail="",
+                stdout_tail=self.stdout,
                 stderr_tail=self.stderr,
                 duration_s=1.0,
                 truncated=False,
@@ -405,3 +412,179 @@ def test_deprecation_changes_no_version_and_replacement_is_not_supported(
     assert w.installs == []
     with pytest.raises(InputError, match="not supported yet"):
         w.run(spec("19.0.0", kind=MigrationKind.REPLACE))
+
+
+# --- pnpm and yarn -------------------------------------------------------------------------------
+
+PNPM = {"pnpm-lock.yaml": "lockfileVersion: '9.0'\n"}
+BERRY = {"yarn.lock": "__metadata:\n  version: 8\n"}
+
+
+def gave(*conflicts: object, **places: Mapping[str, str]) -> dict[str, Any]:
+    """What our script answers; `root` stands for the root, `a` for `packages/a`."""
+    folders = {"" if k == "root" else f"packages/{k}": {**v} for k, v in places.items()}
+    return {"versions": folders, "conflicts": list(conflicts)}
+
+
+@pytest.mark.parametrize(
+    ("files", "program"),
+    [
+        (PNPM, "node -e "),
+        ({"yarn.lock": "# yarn lockfile v1\n"}, "node -e "),
+        (BERRY, "yarn node -e "),
+    ],
+    ids=["pnpm", "classic", "berry"],
+)
+def test_pnpm_and_yarn_are_asked_place_by_place(
+    monkeypatch: pytest.MonkeyPatch, files: dict[str, str], program: str
+) -> None:
+    root = manifest(workspaces=["packages/*"], dependencies={"react": "^17.0.0"})
+    package = json.dumps({"name": "a", "dependencies": {"react": "^17.0.0"}})
+    more = {"packages/a/package.json": package, **files}
+    if files is PNPM:
+        more["pnpm-workspace.yaml"] = "packages: ['packages/*']\n"
+    bad = gave(root={"react": "18.3.1"}, a={"react": "17.0.2"})
+    w = world(monkeypatch, root, bad, bad, **more)
+    with pytest.raises(BumpError, match=r"react in packages/a/package\.json is 17\.0\.2"):
+        w.run(spec("18"))
+    good = gave("widget wants 17", 5, root={"react": "18.3.1"}, a={"react": "18.0.0"})
+    w = world(monkeypatch, root, good, **more)
+    done = w.run(spec("18"))
+    assert done.warnings == ("electron wants a download", "peer conflict: widget wants 17")
+    assert w.sb.orders == [
+        {"out": ".mpilot-ls.json", "places": ["", "packages/a"], "names": ["react"]}
+    ]
+    assert any(argv[-1].startswith(program) for argv in w.sb.execs)
+
+
+@pytest.mark.parametrize("answer", [None, "no", "[]", {}, {"versions": [], "conflicts": 1}])
+def test_an_answer_that_says_nothing_never_passes(
+    monkeypatch: pytest.MonkeyPatch, answer: object
+) -> None:
+    w = world(
+        monkeypatch, manifest(dependencies={"react": "^17.0.0"}), answer, answer, None, **PNPM
+    )
+    with pytest.raises(BumpError, match=r"could not say|not installed"):
+        w.run(spec("18"))
+
+
+def test_a_peer_range_alone_need_not_be_installed_where_it_stands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = manifest(workspaces=["packages/*"], devDependencies={"react": "^17.0.0"})
+    package = json.dumps({"name": "a", "peerDependencies": {"react": "^17.0.0"}})
+    more = {"packages/a/package.json": package, **BERRY}
+    w = world(monkeypatch, root, gave(root={"react": "18.3.1"}), **more)
+    assert len(w.run(spec("18")).changes) == 2
+    nowhere = gave(root={})
+    alone = manifest(peerDependencies={"react": "^17.0.0"})
+    w = world(monkeypatch, alone, nowhere, nowhere, **BERRY)
+    with pytest.raises(BumpError, match="is not installed"):
+        w.run(spec("18"))
+
+
+@pytest.mark.parametrize(
+    ("said", "category"),
+    [
+        ("ERR_PNPM_PEER_DEP_ISSUES", FailureCategory.TRANSITIVE_INCOMPAT),
+        ("ERR_PNPM_FETCH_500", FailureCategory.ENV_INSTALL),
+    ],
+)
+def test_what_pnpm_says_on_stdout_is_read(
+    monkeypatch: pytest.MonkeyPatch, said: str, category: FailureCategory
+) -> None:
+    w = world(monkeypatch, manifest(dependencies={"react": "^17.0.0"}), **PNPM)
+    w.exit_code, w.stdout = 1, said
+    with pytest.raises(BumpError, match=said) as raised:
+        w.run(spec("18"))
+    assert raised.value.category is category
+
+
+@pytest.mark.parametrize(
+    ("fields", "named"),
+    [
+        ({"resolutions": {"**/react": "17.0.2", "@x/react": "1"}}, r"resolutions .* \*\*/react\)"),
+        ({"pnpm": {"overrides": {"react@17": "17.0.2"}}}, r"pnpm\.overrides .* react@17\)"),
+        ({"resolutions": ["react"], "pnpm": 1}, r"not 18$"),
+    ],
+)
+def test_what_holds_a_version_back_is_named(
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, Any], named: str
+) -> None:
+    old = gave(root={"react": "17.0.2"})
+    root = manifest(dependencies={"react": "^17.0.0"}, **fields)
+    w = world(monkeypatch, root, old, old, **PNPM)
+    with pytest.raises(BumpError, match=named):
+        w.run(spec("18"))
+
+
+# --- catalogs ------------------------------------------------------------------------------------
+
+CATALOGS = """# ours
+catalog:
+  react: ^17.0.0   # keep
+  'react-dom': "17.0.2"
+catalogs:
+  types: {'@types/react': ~17.0.1}
+"""
+
+
+def test_a_range_in_a_catalog_is_changed_there(monkeypatch: pytest.MonkeyPatch) -> None:
+    root = manifest(
+        dependencies={"react": "catalog:", "react-dom": "catalog:default"},
+        devDependencies={"@types/react": "catalog:types"},
+    )
+    found = {"react": "18.3.1", "react-dom": "18.3.1", "@types/react": "18.0.1"}
+    w = world(monkeypatch, root, gave(root=found), **{**PNPM, "pnpm-workspace.yaml": CATALOGS})
+    done = w.run(spec("18"))
+    assert w.ws.files["pnpm-workspace.yaml"].data.decode() == (
+        CATALOGS.replace("^17.0.0", "^18").replace("17.0.2", "18").replace("~17.0.1", "~18")
+    )
+    assert w.now() == root
+    assert done.changes == (
+        "react ^17.0.0 -> ^18 (pnpm-workspace.yaml)",
+        "react-dom 17.0.2 -> 18 (pnpm-workspace.yaml)",
+        "@types/react ~17.0.1 -> ~18 (pnpm-workspace.yaml)",
+    )
+
+
+def test_a_catalog_is_checked_in_each_place_and_tried_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = manifest(workspaces=["packages/*"], dependencies={"react": "catalog:"})
+    package = json.dumps({"name": "a", "peerDependencies": {"react": "catalog:"}})
+    files = {
+        "packages/a/package.json": package,
+        ".yarnrc.yml": "catalog:\n  react: ^17.0.0\n",
+        **BERRY,
+    }
+    first = gave(root={"react": "18.3.1"}, a={"react": "18.3.1"})
+    second = gave(root={"react": "18.2.0"}, a={"react": "18.2.0"})
+    w = world(monkeypatch, root, first, second, **files)
+    done = w.run(spec("18.2"))
+    assert w.ws.files[".yarnrc.yml"].data == b"catalog:\n  react: '18.2'\n"
+    assert any("is a peer range too" in warning for warning in done.warnings)
+
+
+@pytest.mark.parametrize(
+    "text", ["catalog: {react: &r ^17.0.0, x: *r}", "catalog: {react: npm:preact@10}", "a: [", ""]
+)
+def test_a_catalog_that_cannot_be_edited_is_refused(
+    monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    root = manifest(dependencies={"react": "catalog:"})
+    w = world(monkeypatch, root, **{**PNPM, "pnpm-workspace.yaml": text})
+    with pytest.raises(InputError, match="it cannot be bumped"):
+        w.run(spec("18"))
+    assert w.installs == []
+
+
+def test_catalogs_read_only_what_is_a_table_of_ranges() -> None:
+    text = "catalog: {a: 1.10, b: [x], [c]: 1}\ncatalogs: {x: 1, y: {a: '2'}}\n"
+    assert {key: e.value for key, e in catalogs.read(text).items()} == {
+        ("default", "a"): "1.10",
+        ("y", "a"): "2",
+    }
+    assert catalogs.read("[" * 100_000) == {}
+    changed = catalogs.set_ranges(text, {("default", "a"): "2", ("y", "a"): "^3"})
+    assert changed == text.replace("1.10", "'2'").replace("a: '2'}}", "a: '^3'}}")

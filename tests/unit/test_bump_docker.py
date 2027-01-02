@@ -49,7 +49,7 @@ def manifests() -> dict[str, list[dict[str, Any]]]:
     }
 
 
-def answers() -> str:
+def answers(url: str = URL) -> str:
     found: dict[str, tuple[str, bytes]] = {}
     for name, versions in manifests().items():
         about: dict[str, Any] = {"name": name, "versions": {}, "time": {}}
@@ -59,11 +59,14 @@ def answers() -> str:
             path = f"/{name}/-/{name.rpartition('/')[2]}-{version}.tgz"
             found[path] = ("application/octet-stream", data)
             digest = base64.b64encode(hashlib.sha512(data).digest()).decode()
-            dist = {"tarball": URL + path, "integrity": f"sha512-{digest}"}
+            shasum = hashlib.sha1(data, usedforsecurity=False).hexdigest()
+            dist = {"tarball": url + path, "integrity": f"sha512-{digest}", "shasum": shasum}
             about["versions"][version] = {**manifest, "dist": dist}
             about["time"][version] = "2020-01-01T00:00:00.000Z"
         about["dist-tags"] = {"latest": versions[-1]["version"]}
-        found[f"/{name.replace('/', '%2f')}"] = ("application/json", json.dumps(about).encode())
+        for slash in ("%2f", "%2F"):  # pnpm writes the second
+            path = f"/{name.replace('/', slash)}"
+            found[path] = ("application/json", json.dumps(about).encode())
     return json.dumps(
         {
             path: {"type": kind, "body": base64.b64encode(body).decode()}
@@ -120,6 +123,7 @@ def locked_and_bumped(
 
 REPO = {
     "package.json": package(
+        private=True,
         scripts={"test": "true"},
         workspaces=["packages/*"],
         dependencies={"react": "^17.0.0", "react-dom": "^17.0.0"},
